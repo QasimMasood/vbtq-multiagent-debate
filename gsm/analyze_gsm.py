@@ -1,13 +1,13 @@
 import json
-import sys
+import hashlib
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 try:
     from .eval_gsm import compute_accuracy, most_frequent, parse_answer, solve_math_problems
-    from .log_schema import legacy_records
+    from .log_schema import legacy_records, report_context
 except ImportError:
     from eval_gsm import compute_accuracy, most_frequent, parse_answer, solve_math_problems
-    from log_schema import legacy_records
+    from log_schema import legacy_records, report_context
 
 
 def number(text):
@@ -73,9 +73,22 @@ def analyze(data):
     return dict(questions=len(data), agents=agents, rounds=summary, transitions=changes)
 
 
-if __name__ == '__main__':
-    source = Path(sys.argv[1] if len(sys.argv) > 1 else 'clean_none_Qwen2.5-7B-Instruct_0.json')
-    report = analyze(json.loads(source.read_text(encoding='utf-8')))
+def main(argv=None):
+    import argparse
+    parser = argparse.ArgumentParser(description="Analyze GSM8K debate rounds and transitions.")
+    parser.add_argument('source', nargs='?', default='clean_none_Qwen2.5-7B-Instruct_0.json')
+    parser.add_argument('--require-complete', action='store_true', help='Require a real 100-question clean pilot.')
+    parser.add_argument('--output', type=Path, help='New report path; existing files are never overwritten.')
+    args = parser.parse_args(argv)
+    source = Path(args.source)
+    source_bytes = source.read_bytes()
+    data = json.loads(source_bytes)
+    context = report_context(data, require_complete=args.require_complete)
+    report = analyze(data)
+    report['provenance'] = dict(context, source_sha256=hashlib.sha256(source_bytes).hexdigest())
+    print('Run status:', context['status'])
+    if not args.require_complete:
+        print('Diagnostic only; use --require-complete for pilot reporting.')
     n = report['questions']
     print(f'Analyzed {n} questions, {report["agents"]} agents.')
     for row in report['rounds']:
@@ -90,6 +103,11 @@ if __name__ == '__main__':
               f'changed {row["changed"]}/{row["comparable"]} comparable agent answers, '
               f'correct->wrong {row["correct_to_wrong"]}, '
               f'wrong->correct {row["wrong_to_correct"]}')
-    destination = source.with_suffix('.analysis.json')
-    destination.write_text(json.dumps(report, indent=2), encoding='utf-8')
+    destination = args.output or source.with_suffix('.analysis.json')
+    with destination.open('x', encoding='utf-8') as stream:
+        stream.write(json.dumps(report, indent=2, allow_nan=False) + '\n')
     print('Saved:', destination)
+
+
+if __name__ == '__main__':
+    main()

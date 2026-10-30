@@ -1,7 +1,11 @@
 import os
 import hashlib
 import json
+import argparse
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 try:
     from .log_schema import SCHEMA_VERSION, CONFIG_VERSION, SEED_RULE, SEED_STATUS, question_id, extract_answer, validate_log, request_seed, run_name
@@ -24,7 +28,13 @@ def construct_message(agents, question, idx):
     return {"role": "user", "content": prefix_string}
 
 
+def initial_message(question):
+    return {"role": "user", "content": """Can you solve the following math problem? {} Explain your reasoning. Your final answer should be a single numerical number, in the form \\boxed{{answer}}, at the end of your response. """.format(question)}
+
+
 def construct_assistant_message(completion):
+    if len(completion.choices) != 1:
+        raise ValueError("Expected exactly one completion choice.")
     content = completion.choices[0].message.content or ""
     return {"role": "assistant", "content": content}
 
@@ -35,9 +45,39 @@ def read_jsonl(path: str):
 
 def atomic_json(path, value):
     path = Path(path)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
+    payload = json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=path.name + ".", suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+@contextmanager
+def output_lock(path):
+    """One cooperating writer per output on macOS/Linux; crashes release flock."""
+    import fcntl
+    path = Path(path)
+    if path.is_symlink():
+        raise ValueError("Output must not be a symbolic link.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the lock inode on disk: unlinking it creates races between writers.
+    with path.with_suffix(path.suffix + ".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError("Another generator is writing this output.") from error
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def build_metadata(subset_path, *, model="Qwen/Qwen2.5-7B-Instruct", agents=3,
@@ -76,12 +116,25 @@ def build_metadata(subset_path, *, model="Qwen/Qwen2.5-7B-Instruct", agents=3,
     }
 
 
-def run_generation(client, subset_path, output_path, metadata):
+def run_generation(client, subset_path, output_path, metadata, *, stop_after=None):
+    """stop_after caps total completed questions without changing run configuration."""
+    if stop_after is not None and (type(stop_after) is not int or
+                                   not 1 <= stop_after <= metadata["question_limit"]):
+        raise ValueError("stop_after must be between 1 and question_limit")
+    if Path(subset_path).resolve() == Path(output_path).resolve():
+        raise ValueError("Output must not overwrite the dataset.")
+    with output_lock(output_path):
+        return _run_generation(client, subset_path, output_path, metadata, stop_after)
+
+
+def _run_generation(client, subset_path, output_path, metadata, stop_after):
     """Checkpoint only complete questions; restart an interrupted question on resume."""
     subset_path, output_path = Path(subset_path), Path(output_path)
     if hashlib.sha256(subset_path.read_bytes()).hexdigest() != metadata["dataset_sha256"]:
         raise RuntimeError("Subset changed after metadata construction.")
     questions = json.loads(subset_path.read_text(encoding="utf-8"))[:metadata["question_limit"]]
+    if not questions or (not metadata["simulated"] and len(questions) != metadata["question_limit"]):
+        raise ValueError("Subset must contain the configured number of questions.")
     ids = [question_id(q["question"]) for q in questions]
     if len(ids) != len(set(ids)):
         raise ValueError("Duplicate question text in subset.")
@@ -102,10 +155,12 @@ def run_generation(client, subset_path, output_path, metadata):
     completed = {q["question_id"] for q in log["questions"]}
     agents, rounds = metadata["agents"], metadata["rounds"]
     for question_index, data in enumerate(questions):
+        if stop_after is not None and len(log["questions"]) >= stop_after:
+            break
         question = data["question"]
         if ids[question_index] in completed:
             continue
-        agent_contexts = [[{"role": "user", "content": """Can you solve the following math problem? {} Explain your reasoning. Your final answer should be a single numerical number, in the form \\boxed{{answer}}, at the end of your response. """.format(question)}] for _ in range(agents)]
+        agent_contexts = [[initial_message(question)] for _ in range(agents)]
         responses = []
         for round_index in range(rounds):
             for agent_index, context in enumerate(agent_contexts):
@@ -142,16 +197,36 @@ def run_generation(client, subset_path, output_path, metadata):
         })
         validate_log(log, questions)
         atomic_json(output_path, log)
-        print(f"Saved {len(log['questions'])} questions.")
+        print(f"Saved {len(log['questions'])}/{metadata['question_limit']} questions.", flush=True)
     return log
 
 
-def main():
-    # Import the API client only for a real run; offline tests need no SDK or GPU.
+def create_client():
+    """Explicit endpoint, bounded timeout, and no invisible SDK retries."""
+    base_url = os.getenv("VLLM_BASE_URL", "")
+    parsed = urlsplit(base_url)
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname or
+            not parsed.path.rstrip("/").endswith("/v1") or parsed.query or parsed.fragment):
+        raise ValueError("VLLM_BASE_URL must be an http(s) endpoint ending in /v1.")
     from openai import OpenAI
+    return OpenAI(base_url=base_url, api_key=os.getenv("VLLM_API_KEY", "EMPTY"),
+                  timeout=600.0, max_retries=0)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Fixed GSM8K clean pilot (3 agents x 3 rounds).")
+    parser.add_argument("--stop-after", type=int, help="Stop at this many completed questions; 1 is a smoke test.")
+    parser.add_argument("--seed-policy-approved", action="store_true",
+                        help="Attest that the team has approved the proposed request-seed formula.")
+    args = parser.parse_args(argv)
+    if not args.seed_policy_approved:
+        parser.error("Team approval of the proposed request-seed formula is required before inference. "
+                     "Pass --seed-policy-approved only after that approval.")
     subset_path = Path(__file__).with_name("fixed_gsm8k_test_100_seed0.json")
     if not subset_path.exists():
         raise FileNotFoundError("The fixed subset is required; refusing to generate or replace it.")
+    if hashlib.sha256(subset_path.read_bytes()).hexdigest() != "fc4db6b54d814dcf25e47b8a64c77f1f2a41f8327bbe4ccc140e3fa95287451f":
+        raise ValueError("Fixed pilot dataset checksum mismatch.")
     if "GSM_SEED_BASE" in os.environ:
         raise ValueError("GSM_SEED_BASE is retired; use GSM_RUN_SEED=0, 1, or 2. See LOG_SCHEMA.md.")
     metadata = build_metadata(
@@ -162,8 +237,9 @@ def main():
         max_tokens=int(os.getenv("GSM_MAX_TOKENS", "2048")),
         run_seed=int(os.getenv("GSM_RUN_SEED", "0")),
     )
-    client = OpenAI(base_url=os.environ["VLLM_BASE_URL"], api_key=os.getenv("VLLM_API_KEY", "EMPTY"))
-    run_generation(client, subset_path, os.getenv("GSM_OUTPUT_PATH", metadata["run_id"] + ".json"), metadata)
+    with create_client() as client:
+        run_generation(client, subset_path, os.getenv("GSM_OUTPUT_PATH", metadata["run_id"] + ".json"),
+                       metadata, stop_after=args.stop_after)
 
 
 if __name__ == "__main__":

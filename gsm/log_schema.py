@@ -1,5 +1,6 @@
 """Versioned logging contract and legacy evaluator adapter (standard library only)."""
 import hashlib
+import math
 import re
 
 try:
@@ -46,12 +47,41 @@ def extract_answer(text, ground_truth=False):
 
 
 def validate_log(log, subset=None):
+    """Normalize malformed JSON failures to ValueError for all entry points."""
+    try:
+        _validate_log(log, subset)
+    except (KeyError, TypeError, IndexError, AttributeError, OverflowError) as error:
+        raise ValueError(f"Malformed log: {error}") from error
+
+
+def _validate_log(log, subset=None):
     """Reject incompatible, partial, duplicated or internally inconsistent records."""
     def require(condition, message):
         if not condition:
             raise ValueError(message)
 
     meta = log["metadata"]
+    require(set(log) == {"metadata", "questions"}, "Invalid top-level fields")
+    require(type(meta["simulated"]) is bool, "simulated must be boolean")
+    require(type(meta["question_limit"]) is int and 1 <= meta["question_limit"] <= 300,
+            "Invalid question limit")
+    for field, low, high in (("temperature", 0, 2), ("top_p", 0, 1)):
+        value = meta[field]
+        require(type(value) in (int, float) and math.isfinite(value) and low <= value <= high,
+                f"Invalid {field}")
+    require(meta["top_p"] > 0, "top_p must be positive")
+    require(type(meta["max_tokens"]) is int and meta["max_tokens"] > 0, "Invalid max_tokens")
+    require((meta["dataset"], meta["dataset_config"], meta["dataset_split"]) ==
+            ("openai/gsm8k", "main", "test"), "Unexpected dataset")
+    require(type(meta["subset_selection_seed"]) is int and meta["subset_selection_seed"] == 0,
+            "Invalid subset selection seed")
+    require(meta["question_id_rule"] == "gsm8k-test-sha256: + sha256(exact question UTF-8)",
+            "Unknown question ID rule")
+    require(isinstance(meta["subset_id"], str) and bool(meta["subset_id"]), "Invalid subset ID")
+    require(re.fullmatch(r"[0-9a-f]{64}", meta["dataset_sha256"]) is not None, "Invalid dataset hash")
+    require(set(meta["code_sha256"]) == {"gen_gsm.py", "eval_gsm.py", "log_schema.py"} and
+            all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in meta["code_sha256"].values()),
+            "Invalid source hashes")
     require(meta["schema_version"] == SCHEMA_VERSION, "Unsupported schema version")
     require(meta["configuration_version"] == CONFIG_VERSION, "Unsupported configuration version")
     require(meta["seed_rule"] == SEED_RULE and meta["seed_status"] == SEED_STATUS, "Unknown seed policy")
@@ -63,9 +93,10 @@ def validate_log(log, subset=None):
             "Invalid agents/rounds")
     require(isinstance(log["questions"], list), "questions must be a list")
     seen_ids, seen_indices = set(), set()
-    for q in log["questions"]:
+    for expected_index, q in enumerate(log["questions"]):
         index = q["question_index"]
         require(type(index) is int and 0 <= index < meta["question_limit"], "Invalid question index")
+        require(index == expected_index, "Questions must be a contiguous prefix in fixed-subset order")
         require(q["question_id"] == question_id(q["question"]), "Question ID mismatch")
         require(q["question_id"] not in seen_ids and index not in seen_indices, "Duplicate question")
         seen_ids.add(q["question_id"])
@@ -98,11 +129,52 @@ def validate_log(log, subset=None):
             for position, message in enumerate(history):
                 require(message["role"] == ("user" if position % 2 == 0 else "assistant") and
                         isinstance(message["content"], str), "Invalid conversation message")
+        if (meta["mode"], meta["variant"]) == ("clean", "none"):
+            # Import at call time to avoid the generator/schema import cycle.
+            try:
+                from .gen_gsm import initial_message, construct_message
+            except ImportError:
+                from gen_gsm import initial_message, construct_message
+            for a, history in enumerate(histories):
+                require(history[0] == initial_message(q["question"]), "Initial prompt mismatch")
+                others = histories[:a] + histories[a + 1:]
+                for r in range(1, rounds):
+                    require(history[2 * r] == construct_message(others, q["question"], 2 * r - 1),
+                            "Peer prompt mismatch")
+
+
+def report_context(data, *, require_complete=False):
+    """Label diagnostic reports; optionally require the complete real fixed pilot."""
+    if "metadata" not in data:
+        if require_complete:
+            raise ValueError("Legacy logs cannot establish a complete real pilot.")
+        return {"status": "LEGACY / unverified", "reportable": False}
+    validate_log(data)
+    meta = data["metadata"]
+    count = len(data["questions"])
+    if count == 0:
+        raise ValueError("No completed questions to evaluate.")
+    complete = count == meta["question_limit"]
+    status = ("SIMULATED" if meta["simulated"] else "REAL") + (" / complete" if complete else " / PARTIAL")
+    if require_complete:
+        from pathlib import Path
+        import json
+        subset_path = Path(__file__).with_name("fixed_gsm8k_test_100_seed0.json")
+        digest = hashlib.sha256(subset_path.read_bytes()).hexdigest()
+        if (not complete or meta["simulated"] or meta["question_limit"] != 100 or
+                digest != "fc4db6b54d814dcf25e47b8a64c77f1f2a41f8327bbe4ccc140e3fa95287451f" or
+                meta["dataset_sha256"] != digest or
+                (meta["mode"], meta["variant"]) != ("clean", "none")):
+            raise ValueError("Require a complete, non-simulated 100-question clean fixed pilot.")
+        validate_log(data, json.loads(subset_path.read_text(encoding="utf-8")))
+    return {"status": status, "questions": count, "question_limit": meta["question_limit"],
+            "run_id": meta["run_id"], "simulated": meta["simulated"],
+            "reportable": require_complete, "seed_status": meta["seed_status"]}
 
 
 def legacy_records(data):
     """Expose old evaluator input without changing its scoring or voting rules."""
-    if not isinstance(data.get("metadata"), dict) or "schema_version" not in data["metadata"]:
+    if "metadata" not in data:
         return data
     validate_log(data)
     agents, rounds = data["metadata"]["agents"], data["metadata"]["rounds"]

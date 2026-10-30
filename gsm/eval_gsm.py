@@ -125,25 +125,27 @@ def most_frequent(values):
         return None
 
     return str(winner)
-    counter = 0
-    num = List[0]
 
-    for i in List:
-        current_frequency = List.count(i)
-        if current_frequency > counter:
-            counter = current_frequency
-            num = i
 
-    return num
-
-if __name__ == "__main__":
-    import sys
+def main(argv=None):
+    import argparse
     try:
-        from .log_schema import legacy_records
+        from .log_schema import legacy_records, report_context
     except ImportError:
-        from log_schema import legacy_records
-    with open(sys.argv[1] if len(sys.argv) > 1 else "clean_none_Qwen2.5-7B-Instruct_0.json", encoding="utf-8") as source:
-        response_dict = legacy_records(json.load(source))
+        from log_schema import legacy_records, report_context
+    parser = argparse.ArgumentParser(description="Final-round strict-majority GSM8K accuracy.")
+    parser.add_argument("source", nargs="?", default="clean_none_Qwen2.5-7B-Instruct_0.json")
+    parser.add_argument("--require-complete", action="store_true", help="Require a real 100-question clean pilot.")
+    args = parser.parse_args(argv)
+    with open(args.source, encoding="utf-8") as source:
+        data = json.load(source)
+    context = report_context(data, require_complete=args.require_complete)
+    response_dict = legacy_records(data)
+    if not response_dict:
+        raise ValueError("No completed questions to evaluate.")
+    print("Run status:", context["status"])
+    if not args.require_complete:
+        print("Diagnostic only; use --require-complete for pilot reporting.")
 
     questions = list(response_dict.keys())
 
@@ -166,4 +168,8 @@ if __name__ == "__main__":
         else:
             raise ValueError(f"Could not parse ground-truth answer: {gt!r}")
     print(f"Final accuracy: {sum(accuracies)}/{len(accuracies)} = {sum(accuracies) / len(accuracies) if accuracies else 0:.1%}")
+
+
+if __name__ == "__main__":
+    main()
 

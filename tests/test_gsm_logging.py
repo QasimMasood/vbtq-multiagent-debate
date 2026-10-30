@@ -208,7 +208,7 @@ class LoggingTests(unittest.TestCase):
                              [call['seed'] for call in client.calls])
 
     def test_one_file_canonical_naming_and_relocated_resume(self):
-        metadata = build_metadata(self.subset)
+        metadata = dict(build_metadata(self.subset), question_limit=len(self.data))
         filename = 'clean_none_Qwen2.5-7B-Instruct_0.json'
         self.assertEqual(metadata['run_id'] + '.json', filename)
         destination = self.root / filename

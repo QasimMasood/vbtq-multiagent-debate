@@ -1,0 +1,2 @@
+# Preserve generated PDF artifacts as binary; do not normalize PDF bytes.
+*.pdf binary

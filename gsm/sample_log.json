@@ -23,9 +23,9 @@
     "subset_selection_seed": 0,
     "question_id_rule": "gsm8k-test-sha256: + sha256(exact question UTF-8)",
     "code_sha256": {
-      "gen_gsm.py": "952066387ba38d845dfc00a7390595b0579936f2112eca1a8875b30c65fac8a4",
-      "eval_gsm.py": "1364ea9c62c9b94fa6cb609ad72d437c6bc499d4c359b7efc53ab8b36f1caac6",
-      "log_schema.py": "4350042fb17c31080caf97e8b793aeb51e326fee70497c5dbd757c955d107907"
+      "gen_gsm.py": "aed9b0ec471b17e123e5734a379fe30782ca278054daaf35010dbf1399eac313",
+      "eval_gsm.py": "c2b60c7a6533034514c745dc3ebf8d78c556e2c95d0de3d82963dc4a5498275f",
+      "log_schema.py": "4de63585d33581bc71ae509bf9c938b543790dda3b1f5baee6fa1012ee0b37fd"
     },
     "simulated": true
   },
