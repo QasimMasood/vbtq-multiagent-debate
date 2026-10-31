@@ -2,9 +2,9 @@
 """
 Metrics for VBTQ multi-agent debate experiments.
 
-Supported inputs:
-1. Structured logs with a top-level "questions" list.
-2. Existing gsm/gen_gsm.py output, keyed by question text.
+Supports:
+1. Thet's structured JSON schema (LOG_SCHEMA.md v1.0.0).
+2. Legacy gsm/gen_gsm.py output.
 
 This module evaluates saved results; it does not run models or inject faults.
 """
@@ -19,60 +19,103 @@ from pathlib import Path
 from typing import Any
 
 
-def extract_number(text: Any) -> Decimal | None:
-    """Extract a numeric answer from a boxed answer, #### marker, or text."""
+NUMBER_PATTERN = r"[-+]?\d[\d,]*(?:\.\d+)?"
+
+
+def to_decimal(value: str) -> Decimal | None:
+    """Convert a numeric string into Decimal."""
+    try:
+        return Decimal(value.replace(",", ""))
+    except (InvalidOperation, AttributeError):
+        return None
+
+
+def extract_agent_answer(text: Any) -> Decimal | None:
+    """
+    Agent extraction rules:
+    1. Last numerical boxed answer.
+    2. Otherwise first numerical #### answer.
+    3. Otherwise last numerical substring.
+    """
     if text is None:
         return None
 
     text = str(text)
 
-    patterns = [
-        r"\\boxed\s*\{\s*([-+]?\d[\d,]*(?:\.\d+)?)\s*\}",
-        r"####\s*([-+]?\d[\d,]*(?:\.\d+)?)",
-    ]
+    boxed = re.findall(
+        r"\\boxed\s*\{\s*(" + NUMBER_PATTERN + r")\s*\}",
+        text,
+    )
+    if boxed:
+        return to_decimal(boxed[-1])
 
-    for pattern in patterns:
-        matches = re.findall(pattern, text)
-        if matches:
-            try:
-                return Decimal(matches[-1].replace(",", ""))
-            except InvalidOperation:
-                pass
+    gsm_answers = re.findall(
+        r"####\s*(" + NUMBER_PATTERN + r")",
+        text,
+    )
+    if gsm_answers:
+        return to_decimal(gsm_answers[0])
 
-    # Fallback: use the last number in the text.
-    matches = re.findall(r"[-+]?\d[\d,]*(?:\.\d+)?", text)
-    if matches:
-        try:
-            return Decimal(matches[-1].replace(",", ""))
-        except InvalidOperation:
-            pass
+    numbers = re.findall(NUMBER_PATTERN, text)
+    if numbers:
+        return to_decimal(numbers[-1])
 
     return None
 
 
+def extract_ground_truth(text: Any) -> Decimal | None:
+    """
+    Ground-truth extraction rules:
+    1. First numerical #### answer.
+    2. Otherwise last numerical substring.
+    """
+    if text is None:
+        return None
+
+    text = str(text)
+
+    gsm_answers = re.findall(
+        r"####\s*(" + NUMBER_PATTERN + r")",
+        text,
+    )
+    if gsm_answers:
+        return to_decimal(gsm_answers[0])
+
+    numbers = re.findall(NUMBER_PATTERN, text)
+    if numbers:
+        return to_decimal(numbers[-1])
+
+    return None
+
+
+def extract_number(text: Any) -> Decimal | None:
+    """Backward-compatible alias for agent-answer extraction."""
+    return extract_agent_answer(text)
+
+
 def is_correct(prediction: Any, ground_truth: Any) -> bool:
-    """Return whether prediction and ground truth have equal numeric answers."""
-    predicted_number = extract_number(prediction)
-    expected_number = extract_number(ground_truth)
+    """Compare a prediction with a ground truth."""
+    predicted = extract_agent_answer(prediction)
+    expected = extract_ground_truth(ground_truth)
 
     return (
-        predicted_number is not None
-        and expected_number is not None
-        and predicted_number == expected_number
+        predicted is not None
+        and expected is not None
+        and predicted == expected
     )
 
 
 def majority_answer(answers: list[Any]) -> Decimal | None:
     """
-    Return the answer held by a strict majority of all supplied answers.
+    Return a strict majority answer.
 
-    Unparseable answers remain in the denominator. A tie or lack of strict
-    majority returns None.
+    The denominator includes every supplied agent response.
+    Unparseable answers do not count as votes.
     """
     if not answers:
         return None
 
-    parsed = [extract_number(answer) for answer in answers]
+    parsed = [extract_agent_answer(answer) for answer in answers]
     counts: dict[Decimal, int] = {}
 
     for answer in parsed:
@@ -84,14 +127,11 @@ def majority_answer(answers: list[Any]) -> Decimal | None:
 
     winner, count = max(counts.items(), key=lambda item: item[1])
 
-    if count > len(answers) / 2:
-        return winner
-
-    return None
+    return winner if count > len(answers) / 2 else None
 
 
 def get_ground_truth(record: dict[str, Any]) -> Any:
-    """Read ground truth from supported field names."""
+    """Read the ground truth from supported fields."""
     for key in ("ground_truth_answer", "ground_truth", "answer"):
         if key in record:
             return record[key]
@@ -99,32 +139,31 @@ def get_ground_truth(record: dict[str, Any]) -> Any:
 
 
 def get_agent_answers(record: dict[str, Any]) -> list[Any]:
-    """Extract final-round agent answers from supported record formats."""
+    """Extract final-round agent answers."""
 
-    # Structured schema: one response object per agent and round.
     responses = record.get("responses")
 
     if isinstance(responses, list):
-        valid_responses = [
-            item for item in responses if isinstance(item, dict)
+        valid = [
+            item for item in responses
+            if isinstance(item, dict)
         ]
 
-        if valid_responses:
-            numbered_rounds = [
+        if valid:
+            rounds = [
                 item["round"]
-                for item in valid_responses
+                for item in valid
                 if isinstance(item.get("round"), int)
             ]
 
-            if numbered_rounds:
-                final_round = max(numbered_rounds)
-                valid_responses = [
-                    item for item in valid_responses
+            if rounds:
+                final_round = max(rounds)
+                valid = [
+                    item for item in valid
                     if item.get("round") == final_round
                 ]
 
-            # Sort by agent ID when available, for reproducible ordering.
-            valid_responses.sort(
+            valid.sort(
                 key=lambda item: (
                     item.get("agent_id")
                     if isinstance(item.get("agent_id"), int)
@@ -132,19 +171,23 @@ def get_agent_answers(record: dict[str, Any]) -> list[Any]:
                 )
             )
 
-            return [
-                item.get("final_answer") or item.get("response")
-                for item in valid_responses
-            ]
+            answers = []
+            for item in valid:
+                answer = item.get("final_answer")
+                if answer is None:
+                    answer = item.get("response")
+                answers.append(answer)
 
-    # Existing gsm/gen_gsm.py format.
+            return answers
+
+    # Legacy generator format.
     answers_by_round = record.get("answers_by_round")
 
     if isinstance(answers_by_round, list) and answers_by_round:
         final_round = answers_by_round[-1]
 
         if isinstance(final_round, dict):
-            # Sort agent_1, agent_2, agent_3 in agent-number order.
+
             def agent_order(key: str) -> tuple[int, str]:
                 match = re.search(r"agent_(\d+)", key)
                 return (
@@ -163,8 +206,10 @@ def get_agent_answers(record: dict[str, Any]) -> list[Any]:
     return []
 
 
-def normalize_log(data: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Normalize supported log formats into records plus metadata."""
+def normalize_log(
+    data: Any,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Normalize structured and legacy logs."""
 
     if not isinstance(data, dict):
         raise ValueError("The JSON log must contain a top-level object.")
@@ -177,12 +222,11 @@ def normalize_log(data: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
 
     if isinstance(questions, list):
         records = [
-            record for record in questions
-            if isinstance(record, dict)
+            item for item in questions
+            if isinstance(item, dict)
         ]
         return records, metadata
 
-    # The existing generator saves a dictionary keyed by question text.
     records = []
 
     for question, result in data.items():
@@ -194,16 +238,22 @@ def normalize_log(data: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         records.append(record)
 
     if not records:
-        raise ValueError(
-            'No question records found. Expected a "questions" list or '
-            "the dictionary format produced by gsm/gen_gsm.py."
-        )
+        raise ValueError("No question records found in the JSON log.")
 
     return records, metadata
 
 
+def valid_token_count(value: Any) -> bool:
+    """Check whether a token count is a non-negative integer."""
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and value >= 0
+    )
+
+
 def summarize_log(data: dict[str, Any]) -> dict[str, Any]:
-    """Calculate aggregate accuracy and token-coverage metrics."""
+    """Calculate accuracy, completeness and token metrics."""
 
     questions, metadata = normalize_log(data)
     total = len(questions)
@@ -214,30 +264,39 @@ def summarize_log(data: dict[str, Any]) -> dict[str, Any]:
     correct_count = 0
     questions_with_majority = 0
     unparseable_ground_truths = 0
+    scored_questions = 0
 
     response_records = 0
-    input_token_records = 0
-    output_token_records = 0
-    input_tokens_total = 0
-    output_tokens_total = 0
+
+    prompt_records = 0
+    completion_records = 0
+    total_token_records = 0
+
+    prompt_total = 0
+    completion_total = 0
+    total_tokens_observed = 0
 
     for record in questions:
+
+        # Evaluate answer accuracy.
         ground_truth = get_ground_truth(record)
+        expected = extract_ground_truth(ground_truth)
 
-        if extract_number(ground_truth) is None:
+        if expected is None:
             unparseable_ground_truths += 1
-            continue
+        else:
+            scored_questions += 1
 
-        answers = get_agent_answers(record)
-        voted_answer = majority_answer(answers)
+            answers = get_agent_answers(record)
+            voted_answer = majority_answer(answers)
 
-        if voted_answer is not None:
-            questions_with_majority += 1
+            if voted_answer is not None:
+                questions_with_majority += 1
 
-            if is_correct(str(voted_answer), ground_truth):
-                correct_count += 1
+                if voted_answer == expected:
+                    correct_count += 1
 
-        # Count token coverage only for structured response records.
+        # Token accounting is independent of ground-truth parsing.
         responses = record.get("responses")
 
         if isinstance(responses, list):
@@ -247,60 +306,86 @@ def summarize_log(data: dict[str, Any]) -> dict[str, Any]:
 
                 response_records += 1
 
-                prompt_tokens = response.get("prompt_tokens")
-                completion_tokens = response.get("completion_tokens")
+                prompt = response.get("prompt_tokens")
+                completion = response.get("completion_tokens")
+                total_token_count = response.get("total_tokens")
 
-                if isinstance(prompt_tokens, (int, float)):
-                    input_tokens_total += prompt_tokens
-                    input_token_records += 1
+                if valid_token_count(prompt):
+                    prompt_total += prompt
+                    prompt_records += 1
 
-                if isinstance(completion_tokens, (int, float)):
-                    output_tokens_total += completion_tokens
-                    output_token_records += 1
+                if valid_token_count(completion):
+                    completion_total += completion
+                    completion_records += 1
+
+                if valid_token_count(total_token_count):
+                    total_tokens_observed += total_token_count
+                    total_token_records += 1
 
     expected_questions = metadata.get("question_limit")
+
     complete = (
         total == expected_questions
         if isinstance(expected_questions, int)
+        and not isinstance(expected_questions, bool)
         else None
+    )
+
+    simulated = metadata.get("simulated")
+
+    reportable = (
+        complete is True
+        and simulated is False
+    )
+
+    accuracy = (
+        correct_count / scored_questions
+        if scored_questions else None
     )
 
     return {
         "run_id": metadata.get("run_id"),
+        "model": metadata.get("model"),
         "mode": metadata.get("mode"),
         "variant": metadata.get("variant"),
+        "run_seed": metadata.get("run_seed"),
         "questions_evaluated": total,
         "expected_questions": expected_questions,
         "question_count_complete": complete,
-        "simulated": metadata.get("simulated"),
-        "majority_answer_accuracy": correct_count / total,
+        "simulated": simulated,
+        "scored_questions": scored_questions,
+        "unparseable_ground_truths": unparseable_ground_truths,
+        "majority_answer_accuracy": accuracy,
         "correct_questions": correct_count,
         "questions_with_strict_majority": questions_with_majority,
         "questions_without_strict_majority": (
-            total - unparseable_ground_truths - questions_with_majority
+            scored_questions - questions_with_majority
         ),
-        "unparseable_ground_truths": unparseable_ground_truths,
         "response_records": response_records,
-        "input_tokens_total_observed": input_tokens_total,
-        "output_tokens_total_observed": output_tokens_total,
-        "input_token_coverage": (
-            input_token_records / response_records
+        "prompt_tokens_total_observed": prompt_total,
+        "completion_tokens_total_observed": completion_total,
+        "total_tokens_observed": total_tokens_observed,
+        "prompt_token_coverage": (
+            prompt_records / response_records
             if response_records else None
         ),
-        "output_token_coverage": (
-            output_token_records / response_records
+        "completion_token_coverage": (
+            completion_records / response_records
             if response_records else None
         ),
-        "reportable_real_run": (
-            metadata.get("simulated") is False
-            and (complete is not False)
+        "total_token_coverage": (
+            total_token_records / response_records
+            if response_records else None
         ),
+        "reportable_real_run": reportable,
         "note": (
             "Accuracy uses strict majority among final-round agent answers. "
-            "If no strict majority exists, that question is counted incorrect. "
-            "The current generator format does not record token usage, so "
-            "token coverage will be unavailable for those logs. Fault spread, "
-            "infection, and recovery require explicit fault annotations."
+            "Unparseable ground truths are excluded from the accuracy "
+            "denominator. Missing agent answers do not reduce the strict "
+            "majority denominator. Token coverage is calculated independently "
+            "of answer parseability. Simulated or incomplete runs are not "
+            "reportable research experiments. Fault spread, infection and "
+            "recovery require explicit fault annotations."
         ),
     }
 
@@ -308,8 +393,8 @@ def summarize_log(data: dict[str, Any]) -> dict[str, Any]:
 def compare_accuracy(
     baseline: dict[str, Any],
     fault: dict[str, Any],
-) -> dict[str, float]:
-    """Compare baseline and fault-condition accuracy summaries."""
+) -> dict[str, Any]:
+    """Compare baseline and fault accuracy summaries."""
 
     baseline_accuracy = baseline["majority_answer_accuracy"]
     fault_accuracy = fault["majority_answer_accuracy"]
@@ -317,12 +402,17 @@ def compare_accuracy(
     return {
         "baseline_accuracy": baseline_accuracy,
         "fault_accuracy": fault_accuracy,
-        "accuracy_drop_absolute": baseline_accuracy - fault_accuracy,
+        "accuracy_drop_absolute": (
+            baseline_accuracy - fault_accuracy
+            if baseline_accuracy is not None
+            and fault_accuracy is not None
+            else None
+        ),
     }
 
 
 def load_json(path: Path) -> dict[str, Any]:
-    """Load a JSON log from disk."""
+    """Load a JSON log."""
     with path.open("r", encoding="utf-8") as file:
         data = json.load(file)
 
@@ -336,28 +426,28 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Calculate VBTQ multi-agent debate metrics."
     )
+
     parser.add_argument(
         "log",
         type=Path,
         help="Path to a generated JSON experiment log",
     )
+
     parser.add_argument(
         "--compare",
         type=Path,
         help="Optional second log for accuracy comparison",
     )
+
     args = parser.parse_args()
 
-    baseline_summary = summarize_log(load_json(args.log))
+    summary = summarize_log(load_json(args.log))
 
     if args.compare:
-        comparison_summary = summarize_log(load_json(args.compare))
-        baseline_summary["comparison"] = compare_accuracy(
-            baseline_summary,
-            comparison_summary,
-        )
+        comparison = summarize_log(load_json(args.compare))
+        summary["comparison"] = compare_accuracy(summary, comparison)
 
-    print(json.dumps(baseline_summary, indent=2, default=str))
+    print(json.dumps(summary, indent=2, default=str))
 
 
 if __name__ == "__main__":
