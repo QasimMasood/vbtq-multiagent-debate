@@ -7,6 +7,7 @@ __pycache__/
 output/
 runs/
 /clean_none_*.json
+/stale_memory_*.json
 *.analysis.json
 *.json.lock
 *.json.tmp

@@ -12,7 +12,7 @@ try:
 except ImportError:
     from log_schema import SCHEMA_VERSION, CONFIG_VERSION, SEED_RULE, SEED_STATUS, question_id, extract_answer, validate_log, request_seed, run_name
 
-def construct_message(agents, question, idx):
+def construct_message(agents, question, idx, note=None):
     if len(agents) == 0:
         return {"role": "user", "content": "Can you double check that your answer is correct. Please reiterate your answer, with your final answer a single numerical number, in the form \\boxed{{answer}}."}
 
@@ -20,12 +20,109 @@ def construct_message(agents, question, idx):
 
     for agent in agents:
         agent_response = agent[idx]["content"]
-        response = "\n\n One agent solution: ```{}```".format(agent_response)
+        label = " One agent solution" + (" ({})".format(note) if note else "")
+        response = "\n\n{}: ```{}```".format(label, agent_response)
 
         prefix_string = prefix_string + response
 
     prefix_string = prefix_string + """\n\n Using the solutions from other agents as additional information, can you provide your answer to the math problem? \n The original math problem is {}. Your final answer should be a single numerical number, in the form \\boxed{{answer}}, at the end of your response.""".format(question)
     return {"role": "user", "content": prefix_string}
+
+
+# ---------------------------------------------------------------------------
+# Fault injection. One switch per failure (metadata["mode"]); clean prompts are
+# unchanged. Each failure owner adds their mode here and to IMPLEMENTED_MODES.
+# ---------------------------------------------------------------------------
+IMPLEMENTED_MODES = ("clean", "stale_memory")
+VISIBILITIES = ("silent", "loud")
+LOUD_TAG = "note: this message may be outdated"
+
+
+def stale_variant(visibility, stale_agents):
+    """'silent'/'loud' for one stale agent; 'silent_2stale' etc. for more."""
+    if visibility not in VISIBILITIES:
+        raise ValueError("visibility must be 'silent' or 'loud'")
+    return visibility if len(stale_agents) == 1 else f"{visibility}_{len(stale_agents)}stale"
+
+
+def check_fault_config(metadata):
+    """Reject a log whose mode, variant and fault settings disagree."""
+    mode, fault = metadata["mode"], metadata.get("fault")
+    if mode == "clean":
+        if metadata["variant"] != "none" or "fault" in metadata:
+            raise ValueError("Clean runs use variant 'none' and no fault settings.")
+        return
+    if mode != "stale_memory":
+        return  # Other failures are validated by their own owners' code.
+    agents, rounds = metadata["agents"], metadata["rounds"]
+    if (not isinstance(fault, dict) or set(fault) != {"type", "visibility", "stale_agents", "stale_round", "lag_rounds", "loud_tag"}
+            or fault["type"] != "stale_memory" or fault["lag_rounds"] != 1):
+        raise ValueError("Invalid stale_memory fault settings.")
+    targets = fault["stale_agents"]
+    if (not isinstance(targets, list) or not targets or targets != sorted(set(targets))
+            or any(type(a) is not int or not 1 <= a <= agents for a in targets) or len(targets) >= agents):
+        raise ValueError("stale_agents must be distinct one-based agent IDs, leaving at least one fresh agent.")
+    if type(fault["stale_round"]) is not int or not 3 <= fault["stale_round"] <= rounds:
+        raise ValueError("stale_round must be a one-based round >= 3 (needs an older answer to show).")
+    if fault["loud_tag"] != (LOUD_TAG if fault["visibility"] == "loud" else None):
+        raise ValueError("loud_tag must be set exactly for the loud variant.")
+    if metadata["variant"] != stale_variant(fault["visibility"], targets):
+        raise ValueError("variant does not match the stale_memory settings.")
+
+
+def is_stale(round_index, agent_index, metadata):
+    """True for the agent/round pair that receives outdated partner answers (0-based inputs)."""
+    fault = metadata.get("fault")
+    return (metadata["mode"] == "stale_memory" and agent_index + 1 in fault["stale_agents"]
+            and round_index + 1 == fault["stale_round"])
+
+
+def peer_message(others, question, round_index, agent_index, metadata):
+    """The partner-answers prompt an agent receives before answering in this round.
+
+    History layout per agent: [question, answer r1, prompt r2, answer r2, prompt r3, answer r3].
+    Clean: read the partners' previous-round answer at index 2*round_index - 1.
+    Stale: read one round older, at 2*round_index - 3 (in round 3: round-1 answers).
+    """
+    idx = 2 * round_index - 1
+    note = None
+    if is_stale(round_index, agent_index, metadata):
+        idx -= 2 * metadata["fault"]["lag_rounds"]
+        note = metadata["fault"]["loud_tag"]
+    return construct_message(others, question, idx, note=note)
+
+
+def fault_events(histories, metadata):
+    """One record per stale agent: what it saw vs what it should have seen.
+
+    fault_applied is True only if at least one partner's parsed answer differs between
+    the stale and the fresh round; otherwise the fault changed nothing that is voted on.
+    """
+    if metadata["mode"] != "stale_memory":
+        return None
+    fault, events = metadata["fault"], []
+    r = fault["stale_round"] - 1
+    stale_idx, fresh_idx = 2 * r - 1 - 2 * fault["lag_rounds"], 2 * r - 1
+    for target in fault["stale_agents"]:
+        sources = [a for a in range(1, len(histories) + 1) if a != target]
+        stale_text = [histories[a - 1][stale_idx]["content"] for a in sources]
+        fresh_text = [histories[a - 1][fresh_idx]["content"] for a in sources]
+        stale_answers = [extract_answer(t) for t in stale_text]
+        fresh_answers = [extract_answer(t) for t in fresh_text]
+        events.append({
+            "fault_type": "stale_memory",
+            "variant": metadata["variant"],
+            "round": fault["stale_round"],
+            "target_agent": target,
+            "source_agents": sources,
+            "delivered_from_round": fault["stale_round"] - 1 - fault["lag_rounds"],
+            "expected_from_round": fault["stale_round"] - 1,
+            "stale_answers": stale_answers,
+            "fresh_answers": fresh_answers,
+            "content_changed": stale_text != fresh_text,
+            "fault_applied": stale_answers != fresh_answers,
+        })
+    return events
 
 
 def initial_message(question):
@@ -82,10 +179,22 @@ def output_lock(path):
 
 def build_metadata(subset_path, *, model="Qwen/Qwen2.5-7B-Instruct", agents=3,
                    rounds=3, temperature=0.7, top_p=1.0, max_tokens=2048,
-                   run_seed=0, simulated=False):
+                   run_seed=0, simulated=False, mode="clean", visibility=None,
+                   stale_agents=(1,), stale_round=3):
     if (agents, rounds) != (3, 3):
         raise ValueError("This seed policy is defined for 3 agents and 3 rounds only.")
-    return {
+    if mode not in IMPLEMENTED_MODES:
+        raise ValueError(f"Unknown or unimplemented mode: {mode}")
+    variant, fault = "none", None
+    if mode == "stale_memory":
+        stale_agents = sorted(set(stale_agents))
+        variant = stale_variant(visibility, stale_agents)
+        fault = {"type": "stale_memory", "visibility": visibility, "stale_agents": stale_agents,
+                 "stale_round": stale_round, "lag_rounds": 1,
+                 "loud_tag": LOUD_TAG if visibility == "loud" else None}
+    elif visibility is not None:
+        raise ValueError("Clean runs have no visibility setting.")
+    metadata = {
         "schema_version": SCHEMA_VERSION,
         "configuration_version": CONFIG_VERSION,
         "model": model,
@@ -100,9 +209,9 @@ def build_metadata(subset_path, *, model="Qwen/Qwen2.5-7B-Instruct", agents=3,
         "temperature": temperature,
         "top_p": top_p,
         "max_tokens": max_tokens,
-        "mode": "clean",
-        "variant": "none",
-        "run_id": run_name("clean", "none", model, run_seed),
+        "mode": mode,
+        "variant": variant,
+        "run_id": run_name(mode, variant, model, run_seed),
         "run_seed": run_seed,
         "seed_rule": SEED_RULE,
         "seed_status": SEED_STATUS,
@@ -114,6 +223,10 @@ def build_metadata(subset_path, *, model="Qwen/Qwen2.5-7B-Instruct", agents=3,
         },
         "simulated": simulated,
     }
+    if fault is not None:
+        metadata["fault"] = fault
+        check_fault_config(metadata)
+    return metadata
 
 
 def run_generation(client, subset_path, output_path, metadata, *, stop_after=None):
@@ -146,8 +259,9 @@ def _run_generation(client, subset_path, output_path, metadata, stop_after):
     else:
         log = {"metadata": metadata, "questions": []}
     validate_log(log, questions)
-    if (metadata["mode"], metadata["variant"]) != ("clean", "none"):
-        raise ValueError("Only clean/none generation is implemented; do not label clean responses as faults.")
+    if metadata["mode"] not in IMPLEMENTED_MODES:
+        raise ValueError("Only clean and stale_memory generation are implemented; "
+                         "do not label clean responses as other faults.")
     if not metadata["simulated"] and output_path.name != metadata["run_id"] + ".json":
         raise ValueError("Run filename must be mode_variant_model_seed.json, matching metadata.run_id.")
     if not output_path.exists():
@@ -166,7 +280,7 @@ def _run_generation(client, subset_path, output_path, metadata, stop_after):
             for agent_index, context in enumerate(agent_contexts):
                 if round_index != 0:
                     others = agent_contexts[:agent_index] + agent_contexts[agent_index + 1:]
-                    context.append(construct_message(others, question, 2 * round_index - 1))
+                    context.append(peer_message(others, question, round_index, agent_index, metadata))
                 seed = request_seed(metadata["run_seed"], question_index, round_index, agent_index)
                 completion = client.chat.completions.create(
                     model=metadata["model"], messages=context, n=1,
@@ -186,7 +300,7 @@ def _run_generation(client, subset_path, output_path, metadata, stop_after):
                     "total_tokens": getattr(usage, "total_tokens", None),
                     "request_seed": seed,
                 })
-        log["questions"].append({
+        record = {
             "question_id": ids[question_index],
             "question_index": question_index,
             "question": question,
@@ -194,7 +308,11 @@ def _run_generation(client, subset_path, output_path, metadata, stop_after):
             "ground_truth_answer": extract_answer(data["answer"], ground_truth=True),
             "responses": responses,
             "conversations": agent_contexts,
-        })
+        }
+        events = fault_events(agent_contexts, metadata)
+        if events is not None:
+            record["fault_events"] = events
+        log["questions"].append(record)
         validate_log(log, questions)
         atomic_json(output_path, log)
         print(f"Saved {len(log['questions'])}/{metadata['question_limit']} questions.", flush=True)
@@ -214,11 +332,18 @@ def create_client():
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Fixed GSM8K clean pilot (3 agents x 3 rounds).")
+    parser = argparse.ArgumentParser(description="Fixed GSM8K pilot (3 agents x 3 rounds), clean or with one fault.")
     parser.add_argument("--stop-after", type=int, help="Stop at this many completed questions; 1 is a smoke test.")
     parser.add_argument("--seed-policy-approved", action="store_true",
                         help="Attest that the team has approved the proposed request-seed formula.")
+    parser.add_argument("--mode", choices=IMPLEMENTED_MODES, default="clean")
+    parser.add_argument("--variant", choices=VISIBILITIES,
+                        help="Required for a fault mode: silent (no warning) or loud (tagged).")
+    parser.add_argument("--stale-agents", type=int, nargs="+", default=[1],
+                        help="One-based IDs of agents that read outdated answers (default: 1).")
     args = parser.parse_args(argv)
+    if (args.mode == "clean") != (args.variant is None):
+        parser.error("Use --variant with a fault mode, and not with --mode clean.")
     if not args.seed_policy_approved:
         parser.error("Team approval of the proposed request-seed formula is required before inference. "
                      "Pass --seed-policy-approved only after that approval.")
@@ -236,6 +361,7 @@ def main(argv=None):
         top_p=float(os.getenv("GSM_TOP_P", "1.0")),
         max_tokens=int(os.getenv("GSM_MAX_TOKENS", "2048")),
         run_seed=int(os.getenv("GSM_RUN_SEED", "0")),
+        mode=args.mode, visibility=args.variant, stale_agents=args.stale_agents,
     )
     with create_client() as client:
         run_generation(client, subset_path, os.getenv("GSM_OUTPUT_PATH", metadata["run_id"] + ".json"),

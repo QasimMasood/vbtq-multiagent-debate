@@ -87,6 +87,12 @@ def _validate_log(log, subset=None):
     require(meta["seed_rule"] == SEED_RULE and meta["seed_status"] == SEED_STATUS, "Unknown seed policy")
     require(meta["run_id"] == run_name(meta["mode"], meta["variant"], meta["model"], meta["run_seed"]),
             "Run ID mismatch")
+    # Import at call time to avoid the generator/schema import cycle.
+    try:
+        from .gen_gsm import initial_message, peer_message, check_fault_config, fault_events
+    except ImportError:
+        from gen_gsm import initial_message, peer_message, check_fault_config, fault_events
+    check_fault_config(meta)
     agents, rounds = meta["agents"], meta["rounds"]
     require((agents, rounds) == (3, 3), "Seed policy currently supports only 3 agents and 3 rounds")
     require(type(agents) is int and agents > 0 and type(rounds) is int and rounds > 0,
@@ -129,18 +135,18 @@ def _validate_log(log, subset=None):
             for position, message in enumerate(history):
                 require(message["role"] == ("user" if position % 2 == 0 else "assistant") and
                         isinstance(message["content"], str), "Invalid conversation message")
-        if (meta["mode"], meta["variant"]) == ("clean", "none"):
-            # Import at call time to avoid the generator/schema import cycle.
-            try:
-                from .gen_gsm import initial_message, construct_message
-            except ImportError:
-                from gen_gsm import initial_message, construct_message
+        if meta["mode"] in ("clean", "stale_memory"):
+            # Rebuild every prompt from the saved answers: proves which round each agent saw.
             for a, history in enumerate(histories):
                 require(history[0] == initial_message(q["question"]), "Initial prompt mismatch")
                 others = histories[:a] + histories[a + 1:]
                 for r in range(1, rounds):
-                    require(history[2 * r] == construct_message(others, q["question"], 2 * r - 1),
+                    require(history[2 * r] == peer_message(others, q["question"], r, a, meta),
                             "Peer prompt mismatch")
+            if meta["mode"] == "clean":
+                require("fault_events" not in q, "Clean question must not have fault events")
+            else:
+                require(q["fault_events"] == fault_events(histories, meta), "Fault event mismatch")
 
 
 def report_context(data, *, require_complete=False):
