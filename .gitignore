@@ -2,3 +2,18 @@
 .venv312/
 __pycache__/
 *.pyc
+
+# Local handoffs, verification logs, and experiment outputs
+output/
+runs/
+/clean_none_*.json
+*.analysis.json
+*.json.lock
+*.json.tmp
+*.json.*.tmp
+
+# Local credentials and OS metadata
+.env
+.env.*
+!.env.example
+.DS_Store

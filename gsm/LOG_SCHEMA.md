@@ -1,0 +1,152 @@
+# GSM8K Multi-Agent Debate — JSON Log Schema v1.0.0
+
+This document defines the JSON log format for Team VBTQ's **clean GSM8K pilot**: 100 fixed test questions, 3 agents, and 3 debate rounds, using Qwen2.5-7B-Instruct through a vLLM-compatible API.
+
+- **Schema version:** `1.0.0`
+- **Configuration version:** `1.1.0` (proposed request-seed policy)
+- **Output:** One self-contained JSON file per run, containing both configuration and question records
+- **Example:** `gsm/sample_log.json` contains **one question and nine simulated responses**. It is not a real Qwen result; exclude it from experimental metrics.
+- **Approval status:** The shared logging format and proposed request-seed mapping require team confirmation before actual experiments.
+
+## 1. Run structure
+
+Each UTF-8 run file is a JSON object with exactly two top-level required fields:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `metadata` | object | Run configuration and reproducibility information |
+| `questions` | array | Completed questions, in fixed-subset order; a checkpoint may contain fewer than 100 |
+
+### Question record
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `question_id` | string | `gsm8k-test-sha256:` plus the lowercase 64-character SHA-256 digest of the exact UTF-8 question text (no whitespace normalization) |
+| `question_index` | integer | Zero-based position **within the fixed subset**, not the original GSM8K test-set index |
+| `question` | string | Original question text |
+| `ground_truth` | string | Full original GSM8K answer, including reasoning and `####` answer |
+| `ground_truth_answer` | string or null | Parsed numerical ground truth |
+| `responses` | array | Nine response objects, ordered by round, then agent ID |
+| `conversations` | array of arrays | Per-agent message histories, ordered by agent ID; six alternating user/assistant messages per agent |
+
+The fixed subset does not include original test-set indices, so none are invented. Question IDs remain stable across runs and reordering; changing the subset order changes `question_index`, the dataset hash, and request seeds. Duplicate question text is rejected.
+
+### Response record
+
+Each question must have one response for every agent/round pair.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `agent_id` | integer | **One-based**: 1, 2, 3 |
+| `round` | integer | **One-based**: 1, 2, 3; round 1 is the initial response |
+| `response` | string | Complete `choices[0].message.content` without trimming; null/absent content is represented as `""` |
+| `final_answer` | string or null | Parsed numerical final answer |
+| `prompt_tokens` | nonnegative integer or null | API `completion.usage.prompt_tokens` |
+| `completion_tokens` | nonnegative integer or null | API `completion.usage.completion_tokens` |
+| `total_tokens` | nonnegative integer or null | API `completion.usage.total_tokens` |
+| `request_seed` | integer | Exact seed sent with that model request |
+
+**Token rule:** Store API-reported values only. An unavailable token count is `null`, **not zero**. Do not estimate token counts or infer `total_tokens` by adding other fields. Prompt usage includes the message history, including previous-round peer answers. Sample-log token fields are all `null`; tests may use explicitly mocked usage.
+
+Each conversation message contains exactly `role` (`user` or `assistant`) and `content` (string). The answer for agent `a` in round `r` matches `conversations[a-1][2*r-1].content` (one-based `a`, `r`). Use `responses` for metrics; use `conversations` to audit prompts.
+
+## 2. Required metadata
+
+All fields below are required in `metadata`.
+
+| Field | Type | Meaning / default |
+| --- | --- | --- |
+| `schema_version` | string | `"1.0.0"` |
+| `configuration_version` | string | `"1.1.0"` |
+| `model` | string | API model identifier; default `Qwen/Qwen2.5-7B-Instruct` |
+| `dataset` | string | `"openai/gsm8k"` |
+| `dataset_config` | string | `"main"` |
+| `dataset_split` | string | `"test"` |
+| `subset_id` | string | `"fixed_gsm8k_test_100_seed0.json"` |
+| `dataset_sha256` | string | SHA-256 of the exact fixed-subset file bytes |
+| `question_limit` | integer | `100` |
+| `agents` | integer | `3` |
+| `rounds` | integer | `3` |
+| `temperature` | number | Default `0.7`; any `GSM_TEMPERATURE` override recorded |
+| `top_p` | number | Default `1.0`; any `GSM_TOP_P` override recorded |
+| `max_tokens` | integer | Default `2048`; any `GSM_MAX_TOKENS` override recorded |
+| `mode` | string | `"clean"` for this generator |
+| `variant` | string | `"none"` for clean (local naming convention) |
+| `run_id` | string | Filename stem, e.g. `clean_none_Qwen2.5-7B-Instruct_0` |
+| `run_seed` | integer | Replicate seed `0`, `1`, or `2`; set via `GSM_RUN_SEED` |
+| `seed_rule` | string | Exact request-seed expression given below |
+| `seed_status` | string | `"pending_team_confirmation"` until team approval |
+| `subset_selection_seed` | integer | `0`; fixed subset was already selected |
+| `question_id_rule` | string | `gsm8k-test-sha256: + sha256(exact question UTF-8)` |
+| `code_sha256` | object | SHA-256 strings for `gen_gsm.py`, `eval_gsm.py`, `log_schema.py` |
+| `simulated` | boolean | `true` for mock/example logs; `false` for normal generation |
+
+`code_sha256` has exactly the three source-file keys above. The model portion of `run_id` uses the last slash-separated model identifier component, replacing characters other than letters, digits, periods, and hyphens with hyphens.
+
+**Fixed-subset SHA-256 at schema preparation:**
+`fc4db6b54d814dcf25e47b8a64c77f1f2a41f8327bbe4ccc140e3fa95287451f`
+
+### Deterministic request seeds — proposed, not yet team-approved
+
+```python
+request_seed = run_seed * 1_000_000 + question_index * 9 + round_index * 3 + agent_index
+```
+
+All three indices in this formula are **zero-based**, even though the saved `round` and `agent_id` fields are one-based. For 100 questions, the request-seed ranges are 0–899, 1,000,000–1,000,899, and 2,000,000–2,000,899 for run seeds 0, 1, 2. The rule excludes failure condition, so corresponding clean/fault requests use matching seeds. Preserve question order and request slots across paired conditions.
+
+The generator currently enforces 3 agents and 3 rounds. Four-round or five-agent extensions require revisiting this seed rule. The old `GSM_SEED_BASE` is rejected. A seed documents the request configuration; it does not guarantee bitwise-identical server output. Temperature `0.7` is protocol-specified; top-p `1.0` and maximum tokens `2048` are retained implementation defaults, not independently approved protocol requirements.
+
+## 3. Answer extraction and scoring
+
+- Numerical answers are stored as **strings** (or `null`), with commas removed. For example, `"16"` and `"16.0"` may remain different strings; compare their numeric values, not raw text.
+- **Agent extraction:** Last numerical `\boxed{...}` answer; otherwise first numerical `####` answer; otherwise last numerical substring.
+- **Ground truth:** First numerical `####` answer; otherwise last numerical substring. No parseable number produces `null`.
+- An extracted answer does **not** prove boxed formatting was present; inspect `response` to measure missing boxes.
+- The existing evaluator uses float equality for correctness and normalized `Decimal` values for voting. A majority requires strictly more than half of **all three agents**; missing parses do not shrink the denominator. A tie/no majority is counted as incorrect.
+- In rounds 2 and 3, agents receive peers' answers from the immediately preceding round. Complete histories are retained.
+
+## 4. Files, checkpoints, and compatibility
+
+A normal run is named `mode_variant_model_seed.json`, e.g. `clean_none_Qwen2.5-7B-Instruct_0.json`. Its `metadata` and `questions` are in the **same file**; no separate `.meta.json` is needed. `sample_log.json` is a simulated fixture, not a production filename. `GSM_OUTPUT_PATH` can change the directory, but real-run basenames must match `metadata.run_id + ".json"`. Pair conditions using metadata fields, not by splitting filenames on underscores.
+
+The generator writes an empty checkpoint before inference and atomically saves each completed question. A partial checkpoint is **not a complete experiment**. For this pilot, require `len(questions) == metadata.question_limit` and `metadata.simulated == false` before computing reportable run metrics. Interrupted questions are regenerated with the same request seeds; finished questions are preserved. Do not write concurrently to one log file.
+
+Resume validates embedded metadata, question identities and positions, response order, extracted answers, seeds, token types, and message histories. Incompatible or legacy results are not silently converted or overwritten. The fixed subset file must already exist. `gsm/eval_gsm.py` and `gsm/analyze_gsm.py` accept both this schema and the earlier question-keyed layout; analysis output remains a separate `.analysis.json` file.
+
+## 5. Minimal metrics parser
+
+```python
+import json
+from decimal import Decimal
+
+with open("clean_none_Qwen2.5-7B-Instruct_0.json", encoding="utf-8") as f:
+    log = json.load(f)
+
+assert log["metadata"]["schema_version"] == "1.0.0"
+assert not log["metadata"]["simulated"]
+assert len(log["questions"]) == log["metadata"]["question_limit"]
+
+for question in log["questions"]:
+    truth = question["ground_truth_answer"]
+    for response in question["responses"]:
+        key = (question["question_id"], response["round"], response["agent_id"])
+        answer = response["final_answer"]
+        correct = None if truth is None else (
+            answer is not None and Decimal(answer) == Decimal(truth)
+        )
+        tokens = response["total_tokens"]  # Missing usage is None, never zero.
+```
+
+For cost metrics, if any of the nine per-question total-token counts is `null`, the question's complete token total is unknown; report coverage instead of substituting zero. Pair clean/failure data by question ID, model, fixed-subset hash, run seed, seed policy, and common sampling parameters. Different failure-mode implementations may legitimately have different code hashes.
+
+**Not yet covered by the clean schema:** Fault application, recipient/timing, and injected wrong answers. These must be logged in future failure modules before infection/recovery/spread can be fully interpreted. Infection requires correct-to-wrong rates adjusted by the paired clean rate; recovery/spread need explicit fault annotations. Tool drift needs a clean-with-tool comparison, and collective gain requires independent baseline runs. The generator currently supports only the 100-question pilot.
+
+## 6. Validation
+
+```bash
+python3 -m unittest discover -s tests -v
+python3 -m gsm.eval_gsm gsm/sample_log.json
+python3 -m gsm.analyze_gsm gsm/sample_log.json
+```
+
+Run these from the repository root. `gsm.log_schema.validate_log(log)` performs structural checks; production generation also validates against the loaded fixed subset. Tests do not require GPU access or API calls. **Any accuracy calculated from `sample_log.json` is illustrative, not a research result.**

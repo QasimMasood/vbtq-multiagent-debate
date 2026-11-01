@@ -1,9 +1,16 @@
 import os
-from openai import OpenAI
+import hashlib
 import json
-import numpy as np
-import random
-from datasets import load_dataset
+import argparse
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.parse import urlsplit
+
+try:
+    from .log_schema import SCHEMA_VERSION, CONFIG_VERSION, SEED_RULE, SEED_STATUS, question_id, extract_answer, validate_log, request_seed, run_name
+except ImportError:
+    from log_schema import SCHEMA_VERSION, CONFIG_VERSION, SEED_RULE, SEED_STATUS, question_id, extract_answer, validate_log, request_seed, run_name
 
 def construct_message(agents, question, idx):
     if len(agents) == 0:
@@ -21,7 +28,13 @@ def construct_message(agents, question, idx):
     return {"role": "user", "content": prefix_string}
 
 
+def initial_message(question):
+    return {"role": "user", "content": """Can you solve the following math problem? {} Explain your reasoning. Your final answer should be a single numerical number, in the form \\boxed{{answer}}, at the end of your response. """.format(question)}
+
+
 def construct_assistant_message(completion):
+    if len(completion.choices) != 1:
+        raise ValueError("Expected exactly one completion choice.")
     content = completion.choices[0].message.content or ""
     return {"role": "assistant", "content": content}
 
@@ -30,64 +43,204 @@ def read_jsonl(path: str):
     with open(path) as fh:
         return [json.loads(line) for line in fh.readlines() if line]
 
-if __name__ == "__main__":
-    client = OpenAI(
-        base_url=os.environ["VLLM_BASE_URL"],
-        api_key=os.getenv("VLLM_API_KEY", "EMPTY"),
-    )
+def atomic_json(path, value):
+    path = Path(path)
+    payload = json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=path.name + ".", suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
-    agents = 3
-    rounds = 3
-    random.seed(0)
 
-    generated_description = {}
+@contextmanager
+def output_lock(path):
+    """One cooperating writer per output on macOS/Linux; crashes release flock."""
+    import fcntl
+    path = Path(path)
+    if path.is_symlink():
+        raise ValueError("Output must not be a symbolic link.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the lock inode on disk: unlinking it creates races between writers.
+    with path.with_suffix(path.suffix + ".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError("Another generator is writing this output.") from error
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
-    subset_path = "gsm/fixed_gsm8k_test_100_seed0.json"
 
-    if os.path.exists(subset_path):
-        with open(subset_path, "r", encoding="utf-8") as f:
-            questions = json.load(f)
+def build_metadata(subset_path, *, model="Qwen/Qwen2.5-7B-Instruct", agents=3,
+                   rounds=3, temperature=0.7, top_p=1.0, max_tokens=2048,
+                   run_seed=0, simulated=False):
+    if (agents, rounds) != (3, 3):
+        raise ValueError("This seed policy is defined for 3 agents and 3 rounds only.")
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "configuration_version": CONFIG_VERSION,
+        "model": model,
+        "dataset": "openai/gsm8k",
+        "dataset_config": "main",
+        "dataset_split": "test",
+        "subset_id": Path(subset_path).name,
+        "dataset_sha256": hashlib.sha256(Path(subset_path).read_bytes()).hexdigest(),
+        "question_limit": 100,
+        "agents": agents,
+        "rounds": rounds,
+        "temperature": temperature,
+        "top_p": top_p,
+        "max_tokens": max_tokens,
+        "mode": "clean",
+        "variant": "none",
+        "run_id": run_name("clean", "none", model, run_seed),
+        "run_seed": run_seed,
+        "seed_rule": SEED_RULE,
+        "seed_status": SEED_STATUS,
+        "subset_selection_seed": 0,
+        "question_id_rule": "gsm8k-test-sha256: + sha256(exact question UTF-8)",
+        "code_sha256": {
+            name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
+            for name in ("gen_gsm.py", "eval_gsm.py", "log_schema.py")
+        },
+        "simulated": simulated,
+    }
+
+
+def run_generation(client, subset_path, output_path, metadata, *, stop_after=None):
+    """stop_after caps total completed questions without changing run configuration."""
+    if stop_after is not None and (type(stop_after) is not int or
+                                   not 1 <= stop_after <= metadata["question_limit"]):
+        raise ValueError("stop_after must be between 1 and question_limit")
+    if Path(subset_path).resolve() == Path(output_path).resolve():
+        raise ValueError("Output must not overwrite the dataset.")
+    with output_lock(output_path):
+        return _run_generation(client, subset_path, output_path, metadata, stop_after)
+
+
+def _run_generation(client, subset_path, output_path, metadata, stop_after):
+    """Checkpoint only complete questions; restart an interrupted question on resume."""
+    subset_path, output_path = Path(subset_path), Path(output_path)
+    if hashlib.sha256(subset_path.read_bytes()).hexdigest() != metadata["dataset_sha256"]:
+        raise RuntimeError("Subset changed after metadata construction.")
+    questions = json.loads(subset_path.read_text(encoding="utf-8"))[:metadata["question_limit"]]
+    if not questions or (not metadata["simulated"] and len(questions) != metadata["question_limit"]):
+        raise ValueError("Subset must contain the configured number of questions.")
+    ids = [question_id(q["question"]) for q in questions]
+    if len(ids) != len(set(ids)):
+        raise ValueError("Duplicate question text in subset.")
+    if output_path.exists():
+        log = json.loads(output_path.read_text(encoding="utf-8"))
+        if log.get("metadata") != metadata:
+            raise RuntimeError("Incompatible or legacy results. Use a new output name.")
+        validate_log(log, questions)
     else:
-        questions = list(load_dataset("openai/gsm8k", "main", split="test"))
-        random.shuffle(questions)
-        questions = questions[:100]
-
-        with open(subset_path, "w", encoding="utf-8") as f:
-            json.dump(questions, f, indent=2)
-
-    for data in questions[:100]:
-        question = data['question']
-        answer = data['answer']
-
-        agent_contexts = [[{"role": "user", "content": """Can you solve the following math problem? {} Explain your reasoning. Your final answer should be a single numerical number, in the form \\boxed{{answer}}, at the end of your response. """.format(question)}] for agent in range(agents)]
-
-        for round in range(rounds):
-            for i, agent_context in enumerate(agent_contexts):
-
-                if round != 0:
-                    agent_contexts_other = agent_contexts[:i] + agent_contexts[i+1:]
-                    message = construct_message(agent_contexts_other, question, 2*round - 1)
-                    agent_context.append(message)
-
+        log = {"metadata": metadata, "questions": []}
+    validate_log(log, questions)
+    if (metadata["mode"], metadata["variant"]) != ("clean", "none"):
+        raise ValueError("Only clean/none generation is implemented; do not label clean responses as faults.")
+    if not metadata["simulated"] and output_path.name != metadata["run_id"] + ".json":
+        raise ValueError("Run filename must be mode_variant_model_seed.json, matching metadata.run_id.")
+    if not output_path.exists():
+        atomic_json(output_path, log)
+    completed = {q["question_id"] for q in log["questions"]}
+    agents, rounds = metadata["agents"], metadata["rounds"]
+    for question_index, data in enumerate(questions):
+        if stop_after is not None and len(log["questions"]) >= stop_after:
+            break
+        question = data["question"]
+        if ids[question_index] in completed:
+            continue
+        agent_contexts = [[initial_message(question)] for _ in range(agents)]
+        responses = []
+        for round_index in range(rounds):
+            for agent_index, context in enumerate(agent_contexts):
+                if round_index != 0:
+                    others = agent_contexts[:agent_index] + agent_contexts[agent_index + 1:]
+                    context.append(construct_message(others, question, 2 * round_index - 1))
+                seed = request_seed(metadata["run_seed"], question_index, round_index, agent_index)
                 completion = client.chat.completions.create(
-                    model=os.getenv("VLLM_MODEL", "Qwen/Qwen2.5-7B-Instruct"),
-                    messages=agent_context,
-                    n=1,
+                    model=metadata["model"], messages=context, n=1,
+                    temperature=metadata["temperature"], top_p=metadata["top_p"],
+                    max_tokens=metadata["max_tokens"], seed=seed,
                 )
-                assistant_message = construct_assistant_message(completion)
-                agent_context.append(assistant_message)
-
-        generated_description[question] = {
-            "ground_truth": answer,
-            "answers_by_round": [
-                {
-                    f"agent_{i + 1}": agent_contexts[i][2 * r + 1]["content"]
-                    for i in range(agents)
-                }
-                for r in range(rounds)
-            ],
+                message = construct_assistant_message(completion)
+                context.append(message)
+                usage = getattr(completion, "usage", None)
+                responses.append({
+                    "agent_id": agent_index + 1,
+                    "round": round_index + 1,
+                    "response": message["content"],
+                    "final_answer": extract_answer(message["content"]),
+                    "prompt_tokens": getattr(usage, "prompt_tokens", None),
+                    "completion_tokens": getattr(usage, "completion_tokens", None),
+                    "total_tokens": getattr(usage, "total_tokens", None),
+                    "request_seed": seed,
+                })
+        log["questions"].append({
+            "question_id": ids[question_index],
+            "question_index": question_index,
+            "question": question,
+            "ground_truth": data["answer"],
+            "ground_truth_answer": extract_answer(data["answer"], ground_truth=True),
+            "responses": responses,
             "conversations": agent_contexts,
-        }
+        })
+        validate_log(log, questions)
+        atomic_json(output_path, log)
+        print(f"Saved {len(log['questions'])}/{metadata['question_limit']} questions.", flush=True)
+    return log
 
-    json.dump(generated_description, open("gsm_{}_{}.json".format(agents, rounds), "w"))
 
+def create_client():
+    """Explicit endpoint, bounded timeout, and no invisible SDK retries."""
+    base_url = os.getenv("VLLM_BASE_URL", "")
+    parsed = urlsplit(base_url)
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname or
+            not parsed.path.rstrip("/").endswith("/v1") or parsed.query or parsed.fragment):
+        raise ValueError("VLLM_BASE_URL must be an http(s) endpoint ending in /v1.")
+    from openai import OpenAI
+    return OpenAI(base_url=base_url, api_key=os.getenv("VLLM_API_KEY", "EMPTY"),
+                  timeout=600.0, max_retries=0)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Fixed GSM8K clean pilot (3 agents x 3 rounds).")
+    parser.add_argument("--stop-after", type=int, help="Stop at this many completed questions; 1 is a smoke test.")
+    parser.add_argument("--seed-policy-approved", action="store_true",
+                        help="Attest that the team has approved the proposed request-seed formula.")
+    args = parser.parse_args(argv)
+    if not args.seed_policy_approved:
+        parser.error("Team approval of the proposed request-seed formula is required before inference. "
+                     "Pass --seed-policy-approved only after that approval.")
+    subset_path = Path(__file__).with_name("fixed_gsm8k_test_100_seed0.json")
+    if not subset_path.exists():
+        raise FileNotFoundError("The fixed subset is required; refusing to generate or replace it.")
+    if hashlib.sha256(subset_path.read_bytes()).hexdigest() != "fc4db6b54d814dcf25e47b8a64c77f1f2a41f8327bbe4ccc140e3fa95287451f":
+        raise ValueError("Fixed pilot dataset checksum mismatch.")
+    if "GSM_SEED_BASE" in os.environ:
+        raise ValueError("GSM_SEED_BASE is retired; use GSM_RUN_SEED=0, 1, or 2. See LOG_SCHEMA.md.")
+    metadata = build_metadata(
+        subset_path,
+        model=os.getenv("VLLM_MODEL", "Qwen/Qwen2.5-7B-Instruct"),
+        temperature=float(os.getenv("GSM_TEMPERATURE", "0.7")),
+        top_p=float(os.getenv("GSM_TOP_P", "1.0")),
+        max_tokens=int(os.getenv("GSM_MAX_TOKENS", "2048")),
+        run_seed=int(os.getenv("GSM_RUN_SEED", "0")),
+    )
+    with create_client() as client:
+        run_generation(client, subset_path, os.getenv("GSM_OUTPUT_PATH", metadata["run_id"] + ".json"),
+                       metadata, stop_after=args.stop_after)
+
+
+if __name__ == "__main__":
+    main()

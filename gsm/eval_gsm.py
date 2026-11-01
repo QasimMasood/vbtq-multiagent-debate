@@ -1,7 +1,4 @@
 import json
-import openai
-import numpy as np
-import time
 import re
 
 def parse_bullets(sentence):
@@ -44,26 +41,23 @@ def parse_yes_no(string):
 
 
 def solve_math_problems(input_str):
-    pattern = r"\d+\.?\d*"
+    match = re.search(r"####\s*([+-]?\d[\d,]*(?:\.\d+)?)", input_str)
 
-    matches = re.findall(pattern, input_str)
-    if matches:
-        return matches[-1]
+    if match:
+        return match.group(1).replace(",", "")
 
-    return None
+    matches = re.findall(r"[+-]?\d[\d,]*(?:\.\d+)?", input_str)
+
+    return matches[-1].replace(",", "") if matches else None
 
 def parse_answer(input_str):
-    pattern = r"\{([0-9.,$]*)\}"
+    pattern = r"\\boxed\s*\{\s*([+-]?\d[\d,]*(?:\.\d+)?)\s*\}"
     matches = re.findall(pattern, input_str)
 
-    solution = None
+    if not matches:
+        return None
 
-    for match_str in matches[::-1]:
-        solution = re.sub(r"[^0-9.]", "", match_str)
-        if solution:
-            break
-
-    return solution
+    return matches[-1].replace(",", "")
 
 
 def compute_accuracy(gt, pred_solution):
@@ -75,11 +69,11 @@ def compute_accuracy(gt, pred_solution):
     if type(pred_solution) == list:
         pred_answers = []
 
-        for pred_solution in pred_solutions:
-            pred_answer = parse_answer(pred_solution)
+        for answer_text in pred_solution:
+            pred_answer = parse_answer(answer_text)
 
             if pred_answer is None:
-                pred_answer = solve_math_problems(pred_solution)
+                pred_answer = solve_math_problems(answer_text)
 
             pred_answers.append(pred_answer)
 
@@ -93,7 +87,7 @@ def compute_accuracy(gt, pred_solution):
             pred_answer = solve_math_problems(pred_solution)
 
     if pred_answer is None:
-        return 1
+        return 0
 
     # try:
     if float(answers) == float(pred_answer):
@@ -106,27 +100,60 @@ def compute_accuracy(gt, pred_solution):
     #     print(pred_solution)
 
 
-def most_frequent(List):
-    counter = 0
-    num = List[0]
+def most_frequent(values):
+    from collections import Counter
+    from decimal import Decimal, InvalidOperation
 
-    for i in List:
-        current_frequency = List.count(i)
-        if current_frequency > counter:
-            counter = current_frequency
-            num = i
+    numeric_votes = []
 
-    return num
+    for value in values:
+        if value is None:
+            continue
 
-if __name__ == "__main__":
-    response_dict = json.load(open("gsm_debate_3_3.json", "r"))
+        try:
+            numeric_votes.append(Decimal(str(value).replace(",", "")))
+        except InvalidOperation:
+            continue
+
+    if not numeric_votes:
+        return None
+
+    winner, votes = Counter(numeric_votes).most_common(1)[0]
+
+    # Require a majority of all agents
+    if votes <= len(values) // 2:
+        return None
+
+    return str(winner)
+
+
+def main(argv=None):
+    import argparse
+    try:
+        from .log_schema import legacy_records, report_context
+    except ImportError:
+        from log_schema import legacy_records, report_context
+    parser = argparse.ArgumentParser(description="Final-round strict-majority GSM8K accuracy.")
+    parser.add_argument("source", nargs="?", default="clean_none_Qwen2.5-7B-Instruct_0.json")
+    parser.add_argument("--require-complete", action="store_true", help="Require a real 100-question clean pilot.")
+    args = parser.parse_args(argv)
+    with open(args.source, encoding="utf-8") as source:
+        data = json.load(source)
+    context = report_context(data, require_complete=args.require_complete)
+    response_dict = legacy_records(data)
+    if not response_dict:
+        raise ValueError("No completed questions to evaluate.")
+    print("Run status:", context["status"])
+    if not args.require_complete:
+        print("Diagnostic only; use --require-complete for pilot reporting.")
 
     questions = list(response_dict.keys())
 
     accuracies = []
 
     for question in questions:
-        responses, gt = response_dict[question]
+        responses = response_dict[question]["conversations"]
+        gt = response_dict[question]["ground_truth"]
 
         pred_solutions = []
         for response in responses:
@@ -139,9 +166,10 @@ if __name__ == "__main__":
         if accurate is not None:
             accuracies.append(float(accurate))
         else:
-            import pdb
-            pdb.set_trace()
-            print(gt)
+            raise ValueError(f"Could not parse ground-truth answer: {gt!r}")
+    print(f"Final accuracy: {sum(accuracies)}/{len(accuracies)} = {sum(accuracies) / len(accuracies) if accuracies else 0:.1%}")
 
-        print("accuracies:", np.mean(accuracies), np.std(accuracies) / (len(accuracies) ** 0.5))
+
+if __name__ == "__main__":
+    main()
 
