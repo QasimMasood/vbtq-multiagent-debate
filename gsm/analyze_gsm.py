@@ -77,7 +77,7 @@ def main(argv=None):
     import argparse
     parser = argparse.ArgumentParser(description="Analyze GSM8K debate rounds and transitions.")
     parser.add_argument('source', nargs='?', default='clean_none_Qwen2.5-7B-Instruct_0.json')
-    parser.add_argument('--require-complete', action='store_true', help='Require a real 100-question clean pilot.')
+    parser.add_argument('--require-complete', action='store_true', help='Require a real complete clean fixed run (100 or 300 questions).')
     parser.add_argument('--output', type=Path, help='New report path; existing files are never overwritten.')
     args = parser.parse_args(argv)
     source = Path(args.source)

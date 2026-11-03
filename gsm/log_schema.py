@@ -12,6 +12,11 @@ SCHEMA_VERSION = "1.0.0"
 CONFIG_VERSION = "1.1.0"
 SEED_RULE = "run_seed * 1_000_000 + question_index * 9 + round_index * 3 + agent_index"
 SEED_STATUS = "pending_team_confirmation"
+# Fixed question subsets by size: file name and SHA-256 of the exact file bytes.
+FIXED_SUBSETS = {
+    100: ("fixed_gsm8k_test_100_seed0.json", "fc4db6b54d814dcf25e47b8a64c77f1f2a41f8327bbe4ccc140e3fa95287451f"),
+    300: ("fixed_gsm8k_test_300_seed0.json", "ad03c04c0ef9e23e22750a9224173b9aee18e896b3833c4ae754a15c8a175ff7"),
+}
 
 
 def request_seed(run_seed, question_index, round_index, agent_index):
@@ -165,13 +170,15 @@ def report_context(data, *, require_complete=False):
     if require_complete:
         from pathlib import Path
         import json
-        subset_path = Path(__file__).with_name("fixed_gsm8k_test_100_seed0.json")
+        name, expected_digest = FIXED_SUBSETS.get(meta["question_limit"], (None, None))
+        if name is None:
+            raise ValueError("Require a complete, non-simulated clean fixed run of 100 or 300 questions.")
+        subset_path = Path(__file__).with_name(name)
         digest = hashlib.sha256(subset_path.read_bytes()).hexdigest()
-        if (not complete or meta["simulated"] or meta["question_limit"] != 100 or
-                digest != "fc4db6b54d814dcf25e47b8a64c77f1f2a41f8327bbe4ccc140e3fa95287451f" or
-                meta["dataset_sha256"] != digest or
+        if (not complete or meta["simulated"] or digest != expected_digest or
+                meta["subset_id"] != name or meta["dataset_sha256"] != digest or
                 (meta["mode"], meta["variant"]) != ("clean", "none")):
-            raise ValueError("Require a complete, non-simulated 100-question clean fixed pilot.")
+            raise ValueError(f"Require a complete, non-simulated {meta['question_limit']}-question clean fixed run.")
         validate_log(data, json.loads(subset_path.read_text(encoding="utf-8")))
     return {"status": status, "questions": count, "question_limit": meta["question_limit"],
             "run_id": meta["run_id"], "simulated": meta["simulated"],
