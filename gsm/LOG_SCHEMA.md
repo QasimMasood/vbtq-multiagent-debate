@@ -62,9 +62,9 @@ All fields below are required in `metadata`.
 | `dataset` | string | `"openai/gsm8k"` |
 | `dataset_config` | string | `"main"` |
 | `dataset_split` | string | `"test"` |
-| `subset_id` | string | `"fixed_gsm8k_test_100_seed0.json"` |
+| `subset_id` | string | `"fixed_gsm8k_test_100_seed0.json"` or `"fixed_gsm8k_test_300_seed0.json"` |
 | `dataset_sha256` | string | SHA-256 of the exact fixed-subset file bytes |
-| `question_limit` | integer | `100` |
+| `question_limit` | integer | `100` (pilot) or `300` (see "300-question subset") |
 | `agents` | integer | `3` |
 | `rounds` | integer | `3` |
 | `temperature` | number | Default `0.7`; any `GSM_TEMPERATURE` override recorded |
@@ -85,6 +85,10 @@ All fields below are required in `metadata`.
 
 **Fixed-subset SHA-256 at schema preparation:**
 `fc4db6b54d814dcf25e47b8a64c77f1f2a41f8327bbe4ccc140e3fa95287451f`
+
+### 300-question subset
+
+`gsm/fixed_gsm8k_test_300_seed0.json` holds 300 GSM8K test questions: the pilot's 100 (unchanged, in the same order) followed by 200 more drawn from the remaining test questions with `random.Random(0).sample`. Build script: `gsm/make_subset.py`. SHA-256: `ad03c04c0ef9e23e22750a9224173b9aee18e896b3833c4ae754a15c8a175ff7`. Select it with `--subset 300` (default `--subset 100`); the log then records `question_limit` 300 and `subset_id` of the 300-question file. The seed rule is unchanged, so questions 0-99 get the same request seeds as in the pilot. `FIXED_SUBSETS` in `gsm/log_schema.py` is the single list of allowed subsets and hashes.
 
 ### Deterministic request seeds — proposed, not yet team-approved
 

@@ -135,7 +135,7 @@ def main(argv=None):
         from log_schema import legacy_records, report_context
     parser = argparse.ArgumentParser(description="Final-round strict-majority GSM8K accuracy.")
     parser.add_argument("source", nargs="?", default="clean_none_Qwen2.5-7B-Instruct_0.json")
-    parser.add_argument("--require-complete", action="store_true", help="Require a real 100-question clean pilot.")
+    parser.add_argument("--require-complete", action="store_true", help="Require a real complete clean fixed run (100 or 300 questions).")
     args = parser.parse_args(argv)
     with open(args.source, encoding="utf-8") as source:
         data = json.load(source)

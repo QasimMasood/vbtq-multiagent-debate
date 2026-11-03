@@ -8,9 +8,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 try:
-    from .log_schema import SCHEMA_VERSION, CONFIG_VERSION, SEED_RULE, SEED_STATUS, question_id, extract_answer, validate_log, request_seed, run_name
+    from .log_schema import SCHEMA_VERSION, CONFIG_VERSION, SEED_RULE, SEED_STATUS, FIXED_SUBSETS, question_id, extract_answer, validate_log, request_seed, run_name
 except ImportError:
-    from log_schema import SCHEMA_VERSION, CONFIG_VERSION, SEED_RULE, SEED_STATUS, question_id, extract_answer, validate_log, request_seed, run_name
+    from log_schema import SCHEMA_VERSION, CONFIG_VERSION, SEED_RULE, SEED_STATUS, FIXED_SUBSETS, question_id, extract_answer, validate_log, request_seed, run_name
 
 def construct_message(agents, question, idx, note=None):
     if len(agents) == 0:
@@ -180,7 +180,7 @@ def output_lock(path):
 def build_metadata(subset_path, *, model="Qwen/Qwen2.5-7B-Instruct", agents=3,
                    rounds=3, temperature=0.7, top_p=1.0, max_tokens=2048,
                    run_seed=0, simulated=False, mode="clean", visibility=None,
-                   stale_agents=(1,), stale_round=3):
+                   stale_agents=(1,), stale_round=3, question_limit=100):
     if (agents, rounds) != (3, 3):
         raise ValueError("This seed policy is defined for 3 agents and 3 rounds only.")
     if mode not in IMPLEMENTED_MODES:
@@ -203,7 +203,7 @@ def build_metadata(subset_path, *, model="Qwen/Qwen2.5-7B-Instruct", agents=3,
         "dataset_split": "test",
         "subset_id": Path(subset_path).name,
         "dataset_sha256": hashlib.sha256(Path(subset_path).read_bytes()).hexdigest(),
-        "question_limit": 100,
+        "question_limit": question_limit,
         "agents": agents,
         "rounds": rounds,
         "temperature": temperature,
@@ -339,6 +339,8 @@ def main(argv=None):
     parser.add_argument("--mode", choices=IMPLEMENTED_MODES, default="clean")
     parser.add_argument("--variant", choices=VISIBILITIES,
                         help="Required for a fault mode: silent (no warning) or loud (tagged).")
+    parser.add_argument("--subset", type=int, choices=sorted(FIXED_SUBSETS), default=100,
+                        help="Number of fixed GSM8K questions: 100 (pilot) or 300 (first 100 are the pilot's).")
     parser.add_argument("--stale-agents", type=int, nargs="+", default=[1],
                         help="One-based IDs of agents that read outdated answers (default: 1).")
     args = parser.parse_args(argv)
@@ -347,11 +349,12 @@ def main(argv=None):
     if not args.seed_policy_approved:
         parser.error("Team approval of the proposed request-seed formula is required before inference. "
                      "Pass --seed-policy-approved only after that approval.")
-    subset_path = Path(__file__).with_name("fixed_gsm8k_test_100_seed0.json")
+    subset_name, subset_digest = FIXED_SUBSETS[args.subset]
+    subset_path = Path(__file__).with_name(subset_name)
     if not subset_path.exists():
         raise FileNotFoundError("The fixed subset is required; refusing to generate or replace it.")
-    if hashlib.sha256(subset_path.read_bytes()).hexdigest() != "fc4db6b54d814dcf25e47b8a64c77f1f2a41f8327bbe4ccc140e3fa95287451f":
-        raise ValueError("Fixed pilot dataset checksum mismatch.")
+    if hashlib.sha256(subset_path.read_bytes()).hexdigest() != subset_digest:
+        raise ValueError("Fixed dataset checksum mismatch.")
     if "GSM_SEED_BASE" in os.environ:
         raise ValueError("GSM_SEED_BASE is retired; use GSM_RUN_SEED=0, 1, or 2. See LOG_SCHEMA.md.")
     metadata = build_metadata(
@@ -362,6 +365,7 @@ def main(argv=None):
         max_tokens=int(os.getenv("GSM_MAX_TOKENS", "2048")),
         run_seed=int(os.getenv("GSM_RUN_SEED", "0")),
         mode=args.mode, visibility=args.variant, stale_agents=args.stale_agents,
+        question_limit=args.subset,
     )
     with create_client() as client:
         run_generation(client, subset_path, os.getenv("GSM_OUTPUT_PATH", metadata["run_id"] + ".json"),
