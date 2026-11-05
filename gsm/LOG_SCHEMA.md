@@ -75,7 +75,7 @@ All fields below are required in `metadata`.
 | `run_id` | string | Filename stem, e.g. `clean_none_Qwen2.5-7B-Instruct_0` |
 | `run_seed` | integer | Replicate seed `0`, `1`, or `2`; set via `GSM_RUN_SEED` |
 | `seed_rule` | string | Exact request-seed expression given below |
-| `seed_status` | string | `"pending_team_confirmation"` until team approval |
+| `seed_status` | string | `"confirmed"` since Farhan approved it on 2026-11-04. Older files say `"pending_team_confirmation"` and still pass |
 | `subset_selection_seed` | integer | `0`; fixed subset was already selected |
 | `question_id_rule` | string | `gsm8k-test-sha256: + sha256(exact question UTF-8)` |
 | `code_sha256` | object | SHA-256 strings for `gen_gsm.py`, `eval_gsm.py`, `log_schema.py` |

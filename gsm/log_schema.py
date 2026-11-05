@@ -11,7 +11,8 @@ except ImportError:
 SCHEMA_VERSION = "1.0.0"
 CONFIG_VERSION = "1.1.0"
 SEED_RULE = "run_seed * 1_000_000 + question_index * 9 + round_index * 3 + agent_index"
-SEED_STATUS = "pending_team_confirmation"
+SEED_STATUS = "confirmed"  # seed rule and sampling approved by Farhan on 2026-11-04
+LEGACY_SEED_STATUS = "pending_team_confirmation"  # still accepted so earlier run files stay valid
 # Fixed question subsets by size: file name and SHA-256 of the exact file bytes.
 FIXED_SUBSETS = {
     100: ("fixed_gsm8k_test_100_seed0.json", "fc4db6b54d814dcf25e47b8a64c77f1f2a41f8327bbe4ccc140e3fa95287451f"),
@@ -89,7 +90,7 @@ def _validate_log(log, subset=None):
             "Invalid source hashes")
     require(meta["schema_version"] == SCHEMA_VERSION, "Unsupported schema version")
     require(meta["configuration_version"] == CONFIG_VERSION, "Unsupported configuration version")
-    require(meta["seed_rule"] == SEED_RULE and meta["seed_status"] == SEED_STATUS, "Unknown seed policy")
+    require(meta["seed_rule"] == SEED_RULE and meta["seed_status"] in (SEED_STATUS, LEGACY_SEED_STATUS), "Unknown seed policy")
     require(meta["run_id"] == run_name(meta["mode"], meta["variant"], meta["model"], meta["run_seed"]),
             "Run ID mismatch")
     # Import at call time to avoid the generator/schema import cycle.

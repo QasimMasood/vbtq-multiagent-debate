@@ -19,13 +19,13 @@
     "run_id": "clean_none_Qwen2.5-7B-Instruct_0",
     "run_seed": 0,
     "seed_rule": "run_seed * 1_000_000 + question_index * 9 + round_index * 3 + agent_index",
-    "seed_status": "pending_team_confirmation",
+    "seed_status": "confirmed",
     "subset_selection_seed": 0,
     "question_id_rule": "gsm8k-test-sha256: + sha256(exact question UTF-8)",
     "code_sha256": {
       "gen_gsm.py": "63c6efa980b7aee1cdbe62a1ae6e2827458d5ee5452c5012cf9aaa8e99b16823",
       "eval_gsm.py": "f3f9a610fe8a035b9704fd877256a639c70b299b236e49b4720997e1b65e0a86",
-      "log_schema.py": "cd124c911278ce1c81047dd81a037e920fefcddb57f080aca27a43add5165d81"
+      "log_schema.py": "8ca30825c9972f870b76ec54dd77ad6e2bc0a6c62755153869baec7e856fa175"
     },
     "simulated": true
   },
