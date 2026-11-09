@@ -162,9 +162,13 @@ def _validate_log(log, subset=None):
                         isinstance(message["content"], str),
                         "Invalid conversation message")
 
-        # Rebuild every prompt from the saved answers. For dropped-message runs,
-        # retain the original one-based partner IDs while passing their histories;
-        # this lets peer_message omit only the configured source for the target.
+        # Wrong handoff borrows the previous saved question's conversations.
+        donor, donor_index = None, None
+        if meta["mode"] == "wrong_handoff" and expected_index > 0:
+            donor_index = expected_index - 1
+            donor = log["questions"][donor_index]["conversations"]
+
+        # Rebuild every prompt, preserving partner IDs for dropped-message checks.
         for a, history in enumerate(histories):
             require(history[0] == initial_message(q["question"]), "Initial prompt mismatch")
 
@@ -172,7 +176,10 @@ def _validate_log(log, subset=None):
                 agent_id for agent_id in range(1, agents + 1)
                 if agent_id != a + 1
             ]
-            others = [histories[agent_id - 1] for agent_id in other_agent_ids]
+            others = [
+                histories[agent_id - 1]
+                for agent_id in other_agent_ids
+            ]
 
             for r in range(1, rounds):
                 expected_prompt = peer_message(
@@ -182,6 +189,7 @@ def _validate_log(log, subset=None):
                     a,
                     meta,
                     other_agent_ids=other_agent_ids,
+                    donor=donor
                 )
                 require(history[2 * r] == expected_prompt, "Peer prompt mismatch")
 
@@ -189,8 +197,14 @@ def _validate_log(log, subset=None):
             require("fault_events" not in q, "Clean question must not have fault events")
         else:
             require(
-                q["fault_events"] == fault_events(histories, meta, q["question"]),
-                "Fault event mismatch",
+                q["fault_events"] == fault_events(
+                    histories,
+                    meta,
+                    question=q["question"],
+                    donor=donor,
+                    donor_index=donor_index
+                ),
+                "Fault event mismatch"
             )
 
 

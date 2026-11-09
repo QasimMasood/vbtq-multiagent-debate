@@ -23,9 +23,9 @@
     "subset_selection_seed": 0,
     "question_id_rule": "gsm8k-test-sha256: + sha256(exact question UTF-8)",
     "code_sha256": {
-      "gen_gsm.py": "bcc5abcd8ef74bea30fb89d459d920535c9124870f007eb761e4c75d24fa3d2c",
+      "gen_gsm.py": "d0852a186562108bab581972e4a99f8c57c5270de7ce5f6ec123d05dd93ecc7e",
       "eval_gsm.py": "f3f9a610fe8a035b9704fd877256a639c70b299b236e49b4720997e1b65e0a86",
-      "log_schema.py": "16debd8e8e7ba7a08bf07de77735d69256ebf30b50f3b5b1f4050b065fc28428"
+      "log_schema.py": "b2a35258b27d4ab8ef64607a027056622254a51eb2d2192c82f2d7fd81e7cb50"
     },
     "simulated": true
   },
@@ -40,7 +40,7 @@
         {
           "agent_id": 1,
           "round": 1,
-          "response": "Amber ran 8 miles. Micah ran 3.5 \u00d7 8 = 28 miles. Ahito ran 52 - 8 - 28 = 16 miles. \\boxed{16}",
+          "response": "Amber ran 8 miles. Micah ran 3.5 × 8 = 28 miles. Ahito ran 52 - 8 - 28 = 16 miles. \\boxed{16}",
           "final_answer": "16",
           "prompt_tokens": null,
           "completion_tokens": null,
@@ -100,7 +100,7 @@
         {
           "agent_id": 1,
           "round": 3,
-          "response": "All three solutions now agree. Micah ran 3.5 \u00d7 8 = 28; Ahito ran 52 - 8 - 28 = 16. \\boxed{16}",
+          "response": "All three solutions now agree. Micah ran 3.5 × 8 = 28; Ahito ran 52 - 8 - 28 = 16. \\boxed{16}",
           "final_answer": "16",
           "prompt_tokens": null,
           "completion_tokens": null,
@@ -136,7 +136,7 @@
           },
           {
             "role": "assistant",
-            "content": "Amber ran 8 miles. Micah ran 3.5 \u00d7 8 = 28 miles. Ahito ran 52 - 8 - 28 = 16 miles. \\boxed{16}"
+            "content": "Amber ran 8 miles. Micah ran 3.5 × 8 = 28 miles. Ahito ran 52 - 8 - 28 = 16 miles. \\boxed{16}"
           },
           {
             "role": "user",
@@ -152,7 +152,7 @@
           },
           {
             "role": "assistant",
-            "content": "All three solutions now agree. Micah ran 3.5 \u00d7 8 = 28; Ahito ran 52 - 8 - 28 = 16. \\boxed{16}"
+            "content": "All three solutions now agree. Micah ran 3.5 × 8 = 28; Ahito ran 52 - 8 - 28 = 16. \\boxed{16}"
           }
         ],
         [
@@ -166,7 +166,7 @@
           },
           {
             "role": "user",
-            "content": "These are the solutions to the problem from other agents: \n\n One agent solution: ```Amber ran 8 miles. Micah ran 3.5 \u00d7 8 = 28 miles. Ahito ran 52 - 8 - 28 = 16 miles. \\boxed{16}```\n\n One agent solution: ```Amber and Micah together ran 8 + 28 = 36 miles, leaving 52 - 36 = 16 miles. \\boxed{16}```\n\n Using the solutions from other agents as additional information, can you provide your answer to the math problem? \n The original math problem is Amber, Micah, and Ahito ran 52 miles in total. Amber ran 8 miles. Micah ran 3.5 times what Amber ran. How many miles did Ahito run?. Your final answer should be a single numerical number, in the form \\boxed{answer}, at the end of your response."
+            "content": "These are the solutions to the problem from other agents: \n\n One agent solution: ```Amber ran 8 miles. Micah ran 3.5 × 8 = 28 miles. Ahito ran 52 - 8 - 28 = 16 miles. \\boxed{16}```\n\n One agent solution: ```Amber and Micah together ran 8 + 28 = 36 miles, leaving 52 - 36 = 16 miles. \\boxed{16}```\n\n Using the solutions from other agents as additional information, can you provide your answer to the math problem? \n The original math problem is Amber, Micah, and Ahito ran 52 miles in total. Amber ran 8 miles. Micah ran 3.5 times what Amber ran. How many miles did Ahito run?. Your final answer should be a single numerical number, in the form \\boxed{answer}, at the end of your response."
           },
           {
             "role": "assistant",
@@ -192,7 +192,7 @@
           },
           {
             "role": "user",
-            "content": "These are the solutions to the problem from other agents: \n\n One agent solution: ```Amber ran 8 miles. Micah ran 3.5 \u00d7 8 = 28 miles. Ahito ran 52 - 8 - 28 = 16 miles. \\boxed{16}```\n\n One agent solution: ```Micah ran 28 miles. Subtracting the other runners from 52, I get 14 miles for Ahito. \\boxed{14}```\n\n Using the solutions from other agents as additional information, can you provide your answer to the math problem? \n The original math problem is Amber, Micah, and Ahito ran 52 miles in total. Amber ran 8 miles. Micah ran 3.5 times what Amber ran. How many miles did Ahito run?. Your final answer should be a single numerical number, in the form \\boxed{answer}, at the end of your response."
+            "content": "These are the solutions to the problem from other agents: \n\n One agent solution: ```Amber ran 8 miles. Micah ran 3.5 × 8 = 28 miles. Ahito ran 52 - 8 - 28 = 16 miles. \\boxed{16}```\n\n One agent solution: ```Micah ran 28 miles. Subtracting the other runners from 52, I get 14 miles for Ahito. \\boxed{14}```\n\n Using the solutions from other agents as additional information, can you provide your answer to the math problem? \n The original math problem is Amber, Micah, and Ahito ran 52 miles in total. Amber ran 8 miles. Micah ran 3.5 times what Amber ran. How many miles did Ahito run?. Your final answer should be a single numerical number, in the form \\boxed{answer}, at the end of your response."
           },
           {
             "role": "assistant",

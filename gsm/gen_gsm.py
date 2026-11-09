@@ -50,9 +50,20 @@ def construct_message(agents, question, idx, note=None):
     return {'role': 'user', 'content': prefix_string}
 
 
-IMPLEMENTED_MODES = ('clean', 'stale_memory', 'dropped_message')
-VISIBILITIES = ('silent', 'loud')
-LOUD_TAG = 'note: this message may be outdated'
+# ---------------------------------------------------------------------------
+# Fault injection. One switch per failure (metadata["mode"]); clean prompts are
+# unchanged. Each failure owner adds their mode here and to IMPLEMENTED_MODES.
+# ---------------------------------------------------------------------------
+IMPLEMENTED_MODES = (
+    "clean",
+    "stale_memory",
+    "dropped_message",
+    "wrong_handoff",
+)
+VISIBILITIES = ("silent", "loud")
+LOUD_TAG = "note: this message may be outdated"
+HANDOFF_LOUD_TAG = "note: this message may be misrouted"
+HANDOFF_DONOR_RULE = "previous_question"
 
 
 def stale_variant(visibility, stale_agents):
@@ -70,6 +81,9 @@ def check_fault_config(metadata):
     if mode == 'clean':
         if metadata['variant'] != 'none' or 'fault' in metadata:
             raise ValueError("Clean runs use variant 'none' and no fault settings.")
+        return
+    if mode == 'wrong_handoff':
+        check_handoff_config(metadata)
         return
 
     agents = metadata['agents']
@@ -160,6 +174,38 @@ def check_fault_config(metadata):
     raise ValueError(f'Unknown or unimplemented mode: {mode}')
 
 
+def check_handoff_config(metadata):
+    """Reject a wrong_handoff log whose settings disagree (owner: Vaishnavi)."""
+    fault, agents, rounds = metadata.get("fault"), metadata["agents"], metadata["rounds"]
+    if (not isinstance(fault, dict)
+            or set(fault) != {"type", "visibility", "target_agents", "handoff_round", "donor_rule", "loud_tag"}
+            or fault["type"] != "wrong_handoff" or fault["donor_rule"] != HANDOFF_DONOR_RULE):
+        raise ValueError("Invalid wrong_handoff fault settings.")
+    targets = fault["target_agents"]
+    if (not isinstance(targets, list) or not targets or targets != sorted(set(targets))
+            or any(type(a) is not int or not 1 <= a <= agents for a in targets) or len(targets) >= agents):
+        raise ValueError("target_agents must be distinct one-based agent IDs, leaving at least one correct agent.")
+    if type(fault["handoff_round"]) is not int or not 2 <= fault["handoff_round"] <= rounds:
+        raise ValueError("handoff_round must be a one-based round >= 2 (round 1 has no partner messages).")
+    if fault["visibility"] not in VISIBILITIES:
+        raise ValueError("visibility must be 'silent' or 'loud'")
+    if fault["loud_tag"] != (HANDOFF_LOUD_TAG if fault["visibility"] == "loud" else None):
+        raise ValueError("loud_tag must be set exactly for the loud variant.")
+    if metadata["variant"] != fault["visibility"]:
+        raise ValueError("variant does not match the wrong_handoff settings.")
+
+
+def is_misrouted(round_index, agent_index, metadata, donor):
+    """True for the agent/round pair that receives another question's partner answers (0-based inputs).
+
+    Question 0 has no earlier question in the run, so it gets no donor and runs clean.
+    """
+    fault = metadata.get("fault")
+    return (metadata["mode"] == "wrong_handoff" and donor is not None
+            and agent_index + 1 in fault["target_agents"]
+            and round_index + 1 == fault["handoff_round"])
+
+
 def is_stale(round_index, agent_index, metadata):
     """True if an agent receives outdated partner answers."""
     fault = metadata.get('fault')
@@ -178,35 +224,30 @@ def is_dropped_message(round_index, agent_index, metadata):
     fault = metadata['fault']
     return (
         agent_index + 1 == fault['target_agent']
-        and round_index + 1 == fault['drop_round']
+        and round_index + 1 == fault['drop_round'] + 1
     )
 
 
 def peer_message(
     others, question, round_index, agent_index,
-    metadata, other_agent_ids=None
+    metadata, other_agent_ids=None, donor=None
 ):
-    """
-    Construct the partner-answers prompt for an agent.
+    """Construct the partner-answers prompt for an agent.
 
-    History layout:
-        [question, answer r1, prompt r2, answer r2, prompt r3, answer r3]
-
-    Clean:
-        Read previous-round answers at index 2 * round_index.
-
-    Stale:
-        Read one round older.
-
-    Dropped message:
-        Omit the source agent's previous-round answer from the
-        target agent's prompt only.
+    Clean: use the previous-round partner answers.
+    Stale memory: use answers from one round earlier.
+    Dropped message: omit the configured source agent.
+    Wrong handoff: use partner histories from the previous question.
     """
     idx = 2 * round_index - 1
     note = None
 
     if is_stale(round_index, agent_index, metadata):
         idx -= 2 * metadata['fault']['lag_rounds']
+        note = metadata['fault']['loud_tag']
+
+    elif is_misrouted(round_index, agent_index, metadata, donor):
+        others = donor[:agent_index] + donor[agent_index + 1:]
         note = metadata['fault']['loud_tag']
 
     if is_dropped_message(round_index, agent_index, metadata):
@@ -233,22 +274,59 @@ def peer_message(
     return construct_message(others, question, idx, note=note)
 
 
-def fault_events(histories, metadata, question=None):
-    """
-    Create auditable event records for the configured fault.
+def handoff_events(histories, metadata, donor, donor_index):
+    """Record what each misrouted agent saw versus what it should have seen."""
+    fault, events = metadata['fault'], []
+    idx = 2 * (fault['handoff_round'] - 1) - 1
 
-    Stale memory:
-        Records what the target saw versus what it should have seen.
+    for target in fault['target_agents']:
+        sources = [
+            agent for agent in range(1, len(histories) + 1)
+            if agent != target
+        ]
 
-    Dropped message:
-        Records the source message that was omitted, the expected
-        prompt without the fault, the actual prompt, and whether
-        the omission changed the target's prompt.
-    """
+        fresh_text = [
+            histories[agent - 1][idx]['content'] for agent in sources
+        ]
+        fresh_answers = [extract_answer(item) for item in fresh_text]
+
+        if donor is None:
+            delivered_text, delivered_answers = fresh_text, fresh_answers
+        else:
+            delivered_text = [
+                donor[agent - 1][idx]['content'] for agent in sources
+            ]
+            delivered_answers = [
+                extract_answer(item) for item in delivered_text
+            ]
+
+        events.append({
+            'fault_type': 'wrong_handoff',
+            'variant': metadata['variant'],
+            'round': fault['handoff_round'],
+            'target_agent': target,
+            'source_agents': sources,
+            'donor_question_index': donor_index,
+            'delivered_answers': delivered_answers,
+            'expected_answers': fresh_answers,
+            'content_changed': delivered_text != fresh_text,
+            'fault_applied': delivered_answers != fresh_answers,
+        })
+
+    return events
+
+
+def fault_events(
+    histories, metadata, question=None, donor=None, donor_index=None
+):
+    """Create auditable event records for the configured fault."""
     mode = metadata['mode']
 
     if mode == 'clean':
         return None
+
+    if mode == 'wrong_handoff':
+        return handoff_events(histories, metadata, donor, donor_index)
 
     fault = metadata['fault']
     events = []
@@ -273,8 +351,8 @@ def fault_events(histories, metadata, question=None):
                 for agent in sources
             ]
 
-            stale_answers = [extract_answer(text) for text in stale_text]
-            fresh_answers = [extract_answer(text) for text in fresh_text]
+            stale_answers = [extract_answer(item) for item in stale_text]
+            fresh_answers = [extract_answer(item) for item in fresh_text]
 
             events.append({
                 'fault_type': 'stale_memory',
@@ -299,9 +377,8 @@ def fault_events(histories, metadata, question=None):
         source = fault['source_agent']
         target = fault['target_agent']
 
-        round_index = drop_round - 1
-        message_idx = 2 * round_index - 1
-        prompt_idx = 2 * round_index
+        message_idx = 2 * drop_round - 1
+        prompt_idx = 2 * drop_round
 
         source_message = histories[source - 1][message_idx]['content']
         actual_prompt = histories[target - 1][prompt_idx]['content']
@@ -326,10 +403,10 @@ def fault_events(histories, metadata, question=None):
         events.append({
             'fault_type': 'dropped_message',
             'variant': metadata['variant'],
-            'round': drop_round,
+            'round': drop_round + 1,
             'source_agent': source,
             'target_agent': target,
-            'delivered_from_round': drop_round - 1,
+            'delivered_from_round': drop_round,
             'omitted_message': source_message,
             'expected_prompt': expected_prompt,
             'actual_prompt': actual_prompt,
@@ -441,7 +518,8 @@ def build_metadata(
     stale_round=3,
     source_agent=2,
     target_agent=1,
-    drop_round=3,
+    drop_round=2,
+    handoff_round=2,
     question_limit=100
 ):
     if (agents, rounds) != (3, 3):
@@ -458,7 +536,6 @@ def build_metadata(
     if mode == 'stale_memory':
         stale_agents = sorted(set(stale_agents))
         variant = stale_variant(visibility, stale_agents)
-
         fault = {
             'type': 'stale_memory',
             'visibility': visibility,
@@ -483,6 +560,21 @@ def build_metadata(
             'drop_round': drop_round
         }
 
+    elif mode == 'wrong_handoff':
+        if visibility not in VISIBILITIES:
+            raise ValueError("visibility must be 'silent' or 'loud'")
+
+        variant = visibility
+        fault = {
+            'type': 'wrong_handoff',
+            'visibility': visibility,
+            'target_agents': [1],
+            'handoff_round': handoff_round,
+            'donor_rule': HANDOFF_DONOR_RULE,
+            'loud_tag': (
+                HANDOFF_LOUD_TAG if visibility == 'loud' else None
+            )
+        }
     elif visibility is not None:
         raise ValueError('Clean runs have no visibility setting.')
 
@@ -599,7 +691,6 @@ def _run_generation(client, subset_path, output_path, metadata, stop_after):
         log = {'metadata': metadata, 'questions': []}
 
     validate_log(log, questions)
-
     if metadata['mode'] not in IMPLEMENTED_MODES:
         raise ValueError('Unsupported generation mode.')
 
@@ -611,7 +702,6 @@ def _run_generation(client, subset_path, output_path, metadata, stop_after):
             'Run filename must be mode_variant_model_seed.json, '
             'matching metadata.run_id.'
         )
-
     if not output_path.exists():
         atomic_json(output_path, log)
 
@@ -633,6 +723,13 @@ def _run_generation(client, subset_path, output_path, metadata, stop_after):
 
         if ids[question_index] in completed:
             continue
+        # Wrong handoff borrows the previous question's saved conversations.
+        # There is no donor for the first question.
+        donor = (
+            log["questions"][question_index - 1]["conversations"]
+            if question_index > 0 else None
+        )
+        donor_index = question_index - 1 if question_index > 0 else None
 
         agent_contexts = [
             [initial_message(question)]
@@ -661,7 +758,8 @@ def _run_generation(client, subset_path, output_path, metadata, stop_after):
                             round_index,
                             agent_index,
                             metadata,
-                            other_agent_ids=other_agent_ids
+                            other_agent_ids=other_agent_ids,
+                            donor=donor
                         )
                     )
 
@@ -714,9 +812,13 @@ def _run_generation(client, subset_path, output_path, metadata, stop_after):
             'responses': responses,
             'conversations': agent_contexts
         }
-
-        events = fault_events(agent_contexts, metadata, question)
-
+        events = fault_events(
+            agent_contexts,
+            metadata,
+            question=question,
+            donor=donor,
+            donor_index=donor_index
+        )
         if events is not None:
             record['fault_events'] = events
 
