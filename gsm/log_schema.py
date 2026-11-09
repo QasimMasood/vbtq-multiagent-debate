@@ -141,18 +141,24 @@ def _validate_log(log, subset=None):
             for position, message in enumerate(history):
                 require(message["role"] == ("user" if position % 2 == 0 else "assistant") and
                         isinstance(message["content"], str), "Invalid conversation message")
-        if meta["mode"] in ("clean", "stale_memory"):
+        if meta["mode"] in ("clean", "stale_memory", "wrong_handoff"):
+            # Wrong handoff: the donor is the previous saved question in this same log.
+            donor, donor_index = None, None
+            if meta["mode"] == "wrong_handoff" and expected_index > 0:
+                donor_index = expected_index - 1
+                donor = log["questions"][donor_index]["conversations"]
             # Rebuild every prompt from the saved answers: proves which round each agent saw.
             for a, history in enumerate(histories):
                 require(history[0] == initial_message(q["question"]), "Initial prompt mismatch")
                 others = histories[:a] + histories[a + 1:]
                 for r in range(1, rounds):
-                    require(history[2 * r] == peer_message(others, q["question"], r, a, meta),
+                    require(history[2 * r] == peer_message(others, q["question"], r, a, meta, donor=donor),
                             "Peer prompt mismatch")
             if meta["mode"] == "clean":
                 require("fault_events" not in q, "Clean question must not have fault events")
             else:
-                require(q["fault_events"] == fault_events(histories, meta), "Fault event mismatch")
+                require(q["fault_events"] == fault_events(histories, meta, donor=donor, donor_index=donor_index),
+                        "Fault event mismatch")
 
 
 def report_context(data, *, require_complete=False):
