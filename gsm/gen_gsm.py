@@ -63,6 +63,7 @@ IMPLEMENTED_MODES = (
 VISIBILITIES = ("silent", "loud")
 LOUD_TAG = "note: this message may be outdated"
 HANDOFF_LOUD_TAG = "note: this message may be misrouted"
+DROPPED_LOUD_TAG = "note: a message from another agent was dropped"
 HANDOFF_DONOR_RULE = "previous_question"
 
 
@@ -145,13 +146,23 @@ def check_fault_config(metadata):
             not isinstance(fault, dict)
             or set(fault) != {
                 'type', 'visibility', 'source_agent',
-                'target_agent', 'drop_round'
+                'target_agent', 'drop_round', 'loud_tag'
             }
             or fault['type'] != 'dropped_message'
-            or fault['visibility'] != 'silent'
-            or metadata['variant'] != 'silent'
         ):
             raise ValueError('Invalid dropped_message fault settings.')
+
+        if fault['visibility'] not in VISIBILITIES:
+            raise ValueError('Invalid dropped_message visibility.')
+
+        expected_tag = (
+            DROPPED_LOUD_TAG if fault['visibility'] == 'loud' else None
+        )
+        if fault['loud_tag'] != expected_tag:
+            raise ValueError('loud_tag must be set exactly for the loud variant.')
+
+        if metadata['variant'] != fault['visibility']:
+            raise ValueError('variant does not match the dropped_message settings.')
 
         source = fault['source_agent']
         target = fault['target_agent']
@@ -257,6 +268,9 @@ def peer_message(
             )
 
         source_agent = metadata['fault']['source_agent']
+
+        if metadata['variant'] == 'loud':
+            note = metadata['fault']['loud_tag']
 
         if len(others) != len(other_agent_ids):
             raise ValueError(
@@ -400,7 +414,7 @@ def fault_events(
             other_histories, question, message_idx
         )['content']
 
-        events.append({
+        event = {
             'fault_type': 'dropped_message',
             'variant': metadata['variant'],
             'round': drop_round + 1,
@@ -412,8 +426,12 @@ def fault_events(
             'actual_prompt': actual_prompt,
             'content_changed': actual_prompt != expected_prompt,
             'fault_applied': actual_prompt != expected_prompt
-        })
+        }
 
+        if metadata['variant'] == 'loud':
+            event['notification'] = fault['loud_tag']
+
+        events.append(event)
         return events
 
     return None
@@ -546,18 +564,19 @@ def build_metadata(
         }
 
     elif mode == 'dropped_message':
-        if visibility != 'silent':
-            raise ValueError(
-                'dropped_message currently supports only silent visibility.'
-            )
+        if visibility not in VISIBILITIES:
+            raise ValueError("visibility must be 'silent' or 'loud'")
 
-        variant = 'silent'
+        variant = visibility
         fault = {
             'type': 'dropped_message',
-            'visibility': 'silent',
+            'visibility': visibility,
             'source_agent': source_agent,
             'target_agent': target_agent,
-            'drop_round': drop_round
+            'drop_round': drop_round,
+            'loud_tag': (
+                DROPPED_LOUD_TAG if visibility == 'loud' else None
+            )
         }
 
     elif mode == 'wrong_handoff':
@@ -892,7 +911,7 @@ def main(argv=None):
         choices=VISIBILITIES,
         help=(
             'Required for a fault mode: silent or loud. '
-            'dropped_message supports silent only.'
+            'dropped_message supports silent and loud.'
         )
     )
     parser.add_argument(
@@ -936,10 +955,10 @@ def main(argv=None):
     parser.add_argument(
         '--drop-round',
         type=int,
-        default=3,
+        default=2,
         help=(
-            'One-based round in which the message is dropped '
-            '(default: 3).'
+            'Round whose message is dropped before the next round '
+            '(default: 2).'
         )
     )
 
@@ -948,14 +967,6 @@ def main(argv=None):
     if (args.mode == 'clean') != (args.variant is None):
         parser.error(
             'Use --variant with a fault mode, and not with --mode clean.'
-        )
-
-    if (
-        args.mode == 'dropped_message'
-        and args.variant != 'silent'
-    ):
-        parser.error(
-            'dropped_message currently supports only --variant silent.'
         )
 
     if not args.seed_policy_approved:

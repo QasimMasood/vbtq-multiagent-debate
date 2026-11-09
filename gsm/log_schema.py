@@ -9,7 +9,7 @@ except ImportError:
     from eval_gsm import parse_answer, solve_math_problems
 
 SCHEMA_VERSION = "1.0.0"
-CONFIG_VERSION = "1.1.0"
+CONFIG_VERSION = "1.2.0"
 SEED_RULE = "run_seed * 1_000_000 + question_index * 9 + round_index * 3 + agent_index"
 SEED_STATUS = "confirmed"  # seed rule and sampling approved by Farhan on 2026-11-04
 LEGACY_SEED_STATUS = "pending_team_confirmation"  # still accepted so earlier run files stay valid

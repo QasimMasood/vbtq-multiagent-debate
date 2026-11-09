@@ -3,7 +3,7 @@
 This document defines the JSON log format for Team VBTQ's **clean GSM8K pilot**: 100 fixed test questions, 3 agents, and 3 debate rounds, using Qwen2.5-7B-Instruct through a vLLM-compatible API.
 
 - **Schema version:** `1.0.0`
-- **Configuration version:** `1.1.0` (proposed request-seed policy)
+- **Configuration version:** `1.2.0` (proposed request-seed policy)
 - **Output:** One self-contained JSON file per run, containing both configuration and question records
 - **Example:** `gsm/sample_log.json` contains **one question and nine simulated responses**. It is not a real Qwen result; exclude it from experimental metrics.
 - **Approval status:** The shared logging format and proposed request-seed mapping require team confirmation before actual experiments.
@@ -57,7 +57,7 @@ All fields below are required in `metadata`.
 | Field | Type | Meaning / default |
 | --- | --- | --- |
 | `schema_version` | string | `"1.0.0"` |
-| `configuration_version` | string | `"1.1.0"` |
+| `configuration_version` | string | `"1.2.0"` |
 | `model` | string | API model identifier; default `Qwen/Qwen2.5-7B-Instruct` |
 | `dataset` | string | `"openai/gsm8k"` |
 | `dataset_config` | string | `"main"` |

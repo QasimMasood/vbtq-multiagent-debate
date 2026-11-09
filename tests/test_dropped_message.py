@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 from gsm.gen_gsm import (
+    DROPPED_LOUD_TAG,
     build_metadata,
     construct_message,
     run_generation,
@@ -33,12 +34,12 @@ class DroppedMessageTests(unittest.TestCase):
         quiet.__enter__()
         self.addCleanup(quiet.__exit__, None, None, None)
 
-    def generate(self, client=None, **kwargs):
+    def generate(self, client=None, visibility="silent", **kwargs):
         metadata = build_metadata(
             self.subset,
             simulated=True,
             mode="dropped_message",
-            visibility="silent",
+            visibility=visibility,
             **kwargs,
         )
 
@@ -50,6 +51,31 @@ class DroppedMessageTests(unittest.TestCase):
         )
 
     # --- Selective message omission ----------------------------------------
+
+    def test_loud_variant_warns_target_without_restoring_dropped_message(self):
+        log = self.generate(visibility="loud")
+        histories = log["questions"][0]["conversations"]
+
+        target_prompt = histories[0][4]["content"]
+
+        self.assertIn(DROPPED_LOUD_TAG, target_prompt)
+        self.assertNotIn(answer(histories[1], 2), target_prompt)
+        self.assertIn(answer(histories[2], 2), target_prompt)
+
+        # The other agents must not receive the warning.
+        for agent_index in (1, 2):
+            self.assertNotIn(DROPPED_LOUD_TAG, histories[agent_index][4]["content"])
+
+    def test_loud_variant_records_notification_and_validates(self):
+        log = self.generate(visibility="loud")
+        event = log["questions"][0]["fault_events"][0]
+
+        self.assertEqual(log["metadata"]["variant"], "loud")
+        self.assertEqual(event["variant"], "loud")
+        self.assertEqual(event["notification"], DROPPED_LOUD_TAG)
+        self.assertTrue(event["fault_applied"])
+
+        validate_log(log)
 
     def test_only_target_loses_source_round2_message(self):
         log = self.generate()
