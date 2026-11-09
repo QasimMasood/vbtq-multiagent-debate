@@ -222,7 +222,7 @@ class LoggingTests(unittest.TestCase):
             self.run_mock(MockClient(fail_at=0), self.root / 'wrong.json', metadata)
         fault_metadata = dict(metadata, mode='dropped_message', variant='silent')
         fault_metadata['run_id'] = run_name('dropped_message', 'silent', metadata['model'], 0)
-        with self.assertRaisesRegex(ValueError, 'Only clean'):
+        with self.assertRaisesRegex(ValueError, 'Invalid dropped_message'):
             self.run_mock(MockClient(fail_at=0), self.root / (fault_metadata['run_id'] + '.json'), fault_metadata)
 
     def test_sample_matches_documented_fields_and_types(self):

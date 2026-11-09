@@ -13,6 +13,7 @@ CONFIG_VERSION = "1.1.0"
 SEED_RULE = "run_seed * 1_000_000 + question_index * 9 + round_index * 3 + agent_index"
 SEED_STATUS = "confirmed"  # seed rule and sampling approved by Farhan on 2026-11-04
 LEGACY_SEED_STATUS = "pending_team_confirmation"  # still accepted so earlier run files stay valid
+
 # Fixed question subsets by size: file name and SHA-256 of the exact file bytes.
 FIXED_SUBSETS = {
     100: ("fixed_gsm8k_test_100_seed0.json", "fc4db6b54d814dcf25e47b8a64c77f1f2a41f8327bbe4ccc140e3fa95287451f"),
@@ -40,7 +41,6 @@ def run_name(mode, variant, model, run_seed):
     return f"{mode}_{variant}_{model_slug}_{run_seed}"
 
 
-
 def question_id(question):
     return "gsm8k-test-sha256:" + hashlib.sha256(question.encode("utf-8")).hexdigest()
 
@@ -62,6 +62,7 @@ def validate_log(log, subset=None):
 
 def _validate_log(log, subset=None):
     """Reject incompatible, partial, duplicated or internally inconsistent records."""
+
     def require(condition, message):
         if not condition:
             raise ValueError(message)
@@ -71,10 +72,12 @@ def _validate_log(log, subset=None):
     require(type(meta["simulated"]) is bool, "simulated must be boolean")
     require(type(meta["question_limit"]) is int and 1 <= meta["question_limit"] <= 300,
             "Invalid question limit")
+
     for field, low, high in (("temperature", 0, 2), ("top_p", 0, 1)):
         value = meta[field]
         require(type(value) in (int, float) and math.isfinite(value) and low <= value <= high,
                 f"Invalid {field}")
+
     require(meta["top_p"] > 0, "top_p must be positive")
     require(type(meta["max_tokens"]) is int and meta["max_tokens"] > 0, "Invalid max_tokens")
     require((meta["dataset"], meta["dataset_config"], meta["dataset_split"]) ==
@@ -90,21 +93,27 @@ def _validate_log(log, subset=None):
             "Invalid source hashes")
     require(meta["schema_version"] == SCHEMA_VERSION, "Unsupported schema version")
     require(meta["configuration_version"] == CONFIG_VERSION, "Unsupported configuration version")
-    require(meta["seed_rule"] == SEED_RULE and meta["seed_status"] in (SEED_STATUS, LEGACY_SEED_STATUS), "Unknown seed policy")
+    require(meta["seed_rule"] == SEED_RULE and meta["seed_status"] in (SEED_STATUS, LEGACY_SEED_STATUS),
+            "Unknown seed policy")
     require(meta["run_id"] == run_name(meta["mode"], meta["variant"], meta["model"], meta["run_seed"]),
             "Run ID mismatch")
+
     # Import at call time to avoid the generator/schema import cycle.
     try:
         from .gen_gsm import initial_message, peer_message, check_fault_config, fault_events
     except ImportError:
         from gen_gsm import initial_message, peer_message, check_fault_config, fault_events
+
     check_fault_config(meta)
+
     agents, rounds = meta["agents"], meta["rounds"]
     require((agents, rounds) == (3, 3), "Seed policy currently supports only 3 agents and 3 rounds")
     require(type(agents) is int and agents > 0 and type(rounds) is int and rounds > 0,
             "Invalid agents/rounds")
     require(isinstance(log["questions"], list), "questions must be a list")
+
     seen_ids, seen_indices = set(), set()
+
     for expected_index, q in enumerate(log["questions"]):
         index = q["question_index"]
         require(type(index) is int and 0 <= index < meta["question_limit"], "Invalid question index")
@@ -113,46 +122,76 @@ def _validate_log(log, subset=None):
         require(q["question_id"] not in seen_ids and index not in seen_indices, "Duplicate question")
         seen_ids.add(q["question_id"])
         seen_indices.add(index)
+
         if subset is not None:
             require(index < len(subset), "Question outside subset")
-            require(q["question"] == subset[index]["question"] and q["ground_truth"] == subset[index]["answer"],
+            require(q["question"] == subset[index]["question"] and
+                    q["ground_truth"] == subset[index]["answer"],
                     "Question does not match fixed subset")
+
         require(q["ground_truth_answer"] == extract_answer(q["ground_truth"], ground_truth=True),
                 "Ground truth extraction mismatch")
         require(len(q["responses"]) == agents * rounds, "Incomplete question responses")
+
         histories = q["conversations"]
         require(len(histories) == agents and all(len(h) == rounds * 2 for h in histories),
                 "Incomplete conversation histories")
+
         for position, response in enumerate(q["responses"]):
             r, a = divmod(position, agents)
             require(type(response["round"]) is int and type(response["agent_id"]) is int and
                     (response["round"], response["agent_id"]) == (r + 1, a + 1),
                     "Responses must be ordered by round then agent")
             require(isinstance(response["response"], str), "Response must be text")
-            require(response["final_answer"] == extract_answer(response["response"]), "Answer extraction mismatch")
+            require(response["final_answer"] == extract_answer(response["response"]),
+                    "Answer extraction mismatch")
             require(type(response["request_seed"]) is int and response["request_seed"] ==
-                    request_seed(meta["run_seed"], index, r, a), "Request seed mismatch")
-            require(histories[a][2 * r + 1] == {"role": "assistant", "content": response["response"]},
+                    request_seed(meta["run_seed"], index, r, a),
+                    "Request seed mismatch")
+            require(histories[a][2 * r + 1] ==
+                    {"role": "assistant", "content": response["response"]},
                     "History mismatch")
+
             for field in ("prompt_tokens", "completion_tokens", "total_tokens"):
                 value = response[field]
                 require(value is None or (type(value) is int and value >= 0), "Invalid token usage")
+
         for history in histories:
             for position, message in enumerate(history):
                 require(message["role"] == ("user" if position % 2 == 0 else "assistant") and
-                        isinstance(message["content"], str), "Invalid conversation message")
-        if meta["mode"] in ("clean", "stale_memory"):
-            # Rebuild every prompt from the saved answers: proves which round each agent saw.
-            for a, history in enumerate(histories):
-                require(history[0] == initial_message(q["question"]), "Initial prompt mismatch")
-                others = histories[:a] + histories[a + 1:]
-                for r in range(1, rounds):
-                    require(history[2 * r] == peer_message(others, q["question"], r, a, meta),
-                            "Peer prompt mismatch")
-            if meta["mode"] == "clean":
-                require("fault_events" not in q, "Clean question must not have fault events")
-            else:
-                require(q["fault_events"] == fault_events(histories, meta), "Fault event mismatch")
+                        isinstance(message["content"], str),
+                        "Invalid conversation message")
+
+        # Rebuild every prompt from the saved answers. For dropped-message runs,
+        # retain the original one-based partner IDs while passing their histories;
+        # this lets peer_message omit only the configured source for the target.
+        for a, history in enumerate(histories):
+            require(history[0] == initial_message(q["question"]), "Initial prompt mismatch")
+
+            other_agent_ids = [
+                agent_id for agent_id in range(1, agents + 1)
+                if agent_id != a + 1
+            ]
+            others = [histories[agent_id - 1] for agent_id in other_agent_ids]
+
+            for r in range(1, rounds):
+                expected_prompt = peer_message(
+                    others,
+                    q["question"],
+                    r,
+                    a,
+                    meta,
+                    other_agent_ids=other_agent_ids,
+                )
+                require(history[2 * r] == expected_prompt, "Peer prompt mismatch")
+
+        if meta["mode"] == "clean":
+            require("fault_events" not in q, "Clean question must not have fault events")
+        else:
+            require(
+                q["fault_events"] == fault_events(histories, meta, q["question"]),
+                "Fault event mismatch",
+            )
 
 
 def report_context(data, *, require_complete=False):
@@ -161,43 +200,67 @@ def report_context(data, *, require_complete=False):
         if require_complete:
             raise ValueError("Legacy logs cannot establish a complete real pilot.")
         return {"status": "LEGACY / unverified", "reportable": False}
+
     validate_log(data)
     meta = data["metadata"]
     count = len(data["questions"])
+
     if count == 0:
         raise ValueError("No completed questions to evaluate.")
+
     complete = count == meta["question_limit"]
-    status = ("SIMULATED" if meta["simulated"] else "REAL") + (" / complete" if complete else " / PARTIAL")
+    status = ("SIMULATED" if meta["simulated"] else "REAL") + (
+        " / complete" if complete else " / PARTIAL"
+    )
+
     if require_complete:
         from pathlib import Path
         import json
+
         name, expected_digest = FIXED_SUBSETS.get(meta["question_limit"], (None, None))
         if name is None:
             raise ValueError("Require a complete, non-simulated clean fixed run of 100 or 300 questions.")
+
         subset_path = Path(__file__).with_name(name)
         digest = hashlib.sha256(subset_path.read_bytes()).hexdigest()
+
         if (not complete or meta["simulated"] or digest != expected_digest or
                 meta["subset_id"] != name or meta["dataset_sha256"] != digest or
                 (meta["mode"], meta["variant"]) != ("clean", "none")):
-            raise ValueError(f"Require a complete, non-simulated {meta['question_limit']}-question clean fixed run.")
+            raise ValueError(
+                f"Require a complete, non-simulated {meta['question_limit']}-question clean fixed run."
+            )
+
         validate_log(data, json.loads(subset_path.read_text(encoding="utf-8")))
-    return {"status": status, "questions": count, "question_limit": meta["question_limit"],
-            "run_id": meta["run_id"], "simulated": meta["simulated"],
-            "reportable": require_complete, "seed_status": meta["seed_status"]}
+
+    return {
+        "status": status,
+        "questions": count,
+        "question_limit": meta["question_limit"],
+        "run_id": meta["run_id"],
+        "simulated": meta["simulated"],
+        "reportable": require_complete,
+        "seed_status": meta["seed_status"],
+    }
 
 
 def legacy_records(data):
     """Expose old evaluator input without changing its scoring or voting rules."""
     if "metadata" not in data:
         return data
+
     validate_log(data)
     agents, rounds = data["metadata"]["agents"], data["metadata"]["rounds"]
+
     return {
         q["question_id"]: {
             "ground_truth": q["ground_truth"],
             "conversations": q["conversations"],
             "answers_by_round": [
-                {f"agent_{a + 1}": q["responses"][r * agents + a]["response"] for a in range(agents)}
+                {
+                    f"agent_{a + 1}": q["responses"][r * agents + a]["response"]
+                    for a in range(agents)
+                }
                 for r in range(rounds)
             ],
         }
