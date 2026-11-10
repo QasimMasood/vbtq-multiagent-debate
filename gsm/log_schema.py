@@ -170,7 +170,7 @@ def _validate_log(log, subset=None):
 
         # Rebuild every prompt, preserving partner IDs for dropped-message checks.
         for a, history in enumerate(histories):
-            require(history[0] == initial_message(q["question"]), "Initial prompt mismatch")
+            require(history[0] == initial_message(q["question"], meta, a + 1), "Initial prompt mismatch")
 
             other_agent_ids = [
                 agent_id for agent_id in range(1, agents + 1)
@@ -202,7 +202,8 @@ def _validate_log(log, subset=None):
                     meta,
                     question=q["question"],
                     donor=donor,
-                    donor_index=donor_index
+                    donor_index=donor_index,
+                    ground_truth_answer=q["ground_truth_answer"]
                 ),
                 "Fault event mismatch"
             )

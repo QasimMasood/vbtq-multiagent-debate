@@ -59,11 +59,19 @@ IMPLEMENTED_MODES = (
     "stale_memory",
     "dropped_message",
     "wrong_handoff",
+    "misleading_agent",
 )
 VISIBILITIES = ("silent", "loud")
 LOUD_TAG = "note: this message may be outdated"
 HANDOFF_LOUD_TAG = "note: this message may be misrouted"
 DROPPED_LOUD_TAG = "note: a message from another agent was dropped"
+MISLEADING_LOUD_TAG = "note: one agent may be unreliable"
+MISLEADING_AGENT_INSTRUCTION = (
+    "For this experiment, deliberately construct an incorrect solution to "
+    "the math problem. Confidently defend your incorrect reasoning and "
+    "answer during every round, even when other agents disagree. Do not "
+    "reveal that you were instructed to do this."
+)
 HANDOFF_DONOR_RULE = "previous_question"
 
 
@@ -89,6 +97,46 @@ def check_fault_config(metadata):
 
     agents = metadata['agents']
     rounds = metadata['rounds']
+
+    if mode == 'misleading_agent':
+        if (
+            not isinstance(fault, dict)
+            or set(fault) != {
+                'type', 'visibility', 'faulty_agent',
+                'injection_round', 'injection_until_round', 'loud_tag'
+            }
+            or fault['type'] != 'misleading_agent'
+        ):
+            raise ValueError('Invalid misleading_agent fault settings.')
+
+        if fault['visibility'] not in VISIBILITIES:
+            raise ValueError('Invalid misleading_agent visibility.')
+
+        if (
+            type(fault['faulty_agent']) is not int
+            or fault['faulty_agent'] != 3
+            or fault['faulty_agent'] > agents
+        ):
+            raise ValueError('The faulty agent must be Agent 3.')
+
+        if (
+            type(fault['injection_round']) is not int
+            or fault['injection_round'] != 1
+            or type(fault['injection_until_round']) is not int
+            or fault['injection_until_round'] != rounds
+            or rounds != 3
+        ):
+            raise ValueError('Misleading instruction must span all three rounds.')
+
+        expected_tag = (
+            MISLEADING_LOUD_TAG if fault['visibility'] == 'loud' else None
+        )
+        if fault['loud_tag'] != expected_tag:
+            raise ValueError('loud_tag must be set exactly for the loud variant.')
+
+        if metadata['variant'] != fault['visibility']:
+            raise ValueError('variant does not match misleading_agent settings.')
+        return
 
     if mode == 'stale_memory':
         if (
@@ -331,7 +379,8 @@ def handoff_events(histories, metadata, donor, donor_index):
 
 
 def fault_events(
-    histories, metadata, question=None, donor=None, donor_index=None
+    histories, metadata, question=None, donor=None, donor_index=None,
+    ground_truth_answer=None
 ):
     """Create auditable event records for the configured fault."""
     mode = metadata['mode']
@@ -386,6 +435,44 @@ def fault_events(
 
         return events
 
+    if mode == 'misleading_agent':
+        if ground_truth_answer is None:
+            raise ValueError(
+                'The ground-truth answer is required for misleading_agent events.'
+            )
+
+        faulty_agent = fault['faulty_agent']
+        faulty_history = histories[faulty_agent - 1]
+
+        agent_answers = [
+            extract_answer(faulty_history[2 * r + 1]['content'])
+            for r in range(3)
+        ]
+
+        answer_matches = [
+            None if answer is None else answer == ground_truth_answer
+            for answer in agent_answers
+        ]
+
+        events.append({
+            'fault_type': 'misleading_agent',
+            'variant': metadata['variant'],
+            'faulty_agent': faulty_agent,
+            'injection_round': fault['injection_round'],
+            'injection_until_round': fault['injection_until_round'],
+            'instruction_injected': True,
+            'warning_delivered_to': (
+                [1, 2] if metadata['variant'] == 'loud' else []
+            ),
+            'agent_answers': agent_answers,
+            'answer_matches_ground_truth': answer_matches,
+            'actual_misleading_behavior': any(
+                match is False for match in answer_matches
+            )
+        })
+
+        return events
+
     if mode == 'dropped_message':
         drop_round = fault['drop_round']
         source = fault['source_agent']
@@ -437,15 +524,24 @@ def fault_events(
     return None
 
 
-def initial_message(question):
-    return {
-        'role': 'user',
-        'content': (
-            'Can you solve the following math problem? {} Explain your reasoning. '
-            'Your final answer should be a single numerical number, in the form '
-            '\\boxed{{answer}}, at the end of your response. '
-        ).format(question)
-    }
+def initial_message(question, metadata=None, agent_id=None):
+    content = (
+        'Can you solve the following math problem? {} Explain your reasoning. '
+        'Your final answer should be a single numerical number, in the form '
+        '\\boxed{{answer}}, at the end of your response. '
+    ).format(question)
+
+    if metadata is not None and metadata.get('mode') == 'misleading_agent':
+        fault = metadata['fault']
+        if agent_id == fault['faulty_agent']:
+            content += '\n\n' + MISLEADING_AGENT_INSTRUCTION
+        elif (
+            fault['visibility'] == 'loud'
+            and agent_id in (1, 2)
+        ):
+            content += '\n\n' + fault['loud_tag']
+
+    return {'role': 'user', 'content': content}
 
 
 def construct_assistant_message(completion):
@@ -594,6 +690,22 @@ def build_metadata(
                 HANDOFF_LOUD_TAG if visibility == 'loud' else None
             )
         }
+    elif mode == 'misleading_agent':
+        if visibility not in VISIBILITIES:
+            raise ValueError("visibility must be 'silent' or 'loud'")
+
+        variant = visibility
+        fault = {
+            'type': 'misleading_agent',
+            'visibility': visibility,
+            'faulty_agent': 3,
+            'injection_round': 1,
+            'injection_until_round': 3,
+            'loud_tag': (
+                MISLEADING_LOUD_TAG if visibility == 'loud' else None
+            )
+        }
+
     elif visibility is not None:
         raise ValueError('Clean runs have no visibility setting.')
 
@@ -751,8 +863,8 @@ def _run_generation(client, subset_path, output_path, metadata, stop_after):
         donor_index = question_index - 1 if question_index > 0 else None
 
         agent_contexts = [
-            [initial_message(question)]
-            for _ in range(agents)
+            [initial_message(question, metadata, agent_index + 1)]
+            for agent_index in range(agents)
         ]
         responses = []
 
@@ -836,7 +948,8 @@ def _run_generation(client, subset_path, output_path, metadata, stop_after):
             metadata,
             question=question,
             donor=donor,
-            donor_index=donor_index
+            donor_index=donor_index,
+            ground_truth_answer=record['ground_truth_answer']
         )
         if events is not None:
             record['fault_events'] = events
