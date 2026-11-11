@@ -141,7 +141,7 @@ def _validate_log(log, subset=None):
             for position, message in enumerate(history):
                 require(message["role"] == ("user" if position % 2 == 0 else "assistant") and
                         isinstance(message["content"], str), "Invalid conversation message")
-        if meta["mode"] in ("clean", "stale_memory", "wrong_handoff"):
+        if meta["mode"] in ("clean", "stale_memory", "wrong_handoff", "tool_drift"):
             # Wrong handoff: the donor is the previous saved question in this same log.
             donor, donor_index = None, None
             if meta["mode"] == "wrong_handoff" and expected_index > 0:
@@ -154,7 +154,10 @@ def _validate_log(log, subset=None):
                 for r in range(1, rounds):
                     require(history[2 * r] == peer_message(others, q["question"], r, a, meta, donor=donor),
                             "Peer prompt mismatch")
-            if meta["mode"] == "clean":
+            if meta["mode"] == "tool_drift":
+                require(re.fullmatch(r"[0-9a-f]{64}", q["tool_trace_sha256"]) and "fault_events" not in q,
+                        "Invalid calculator trace reference")
+            elif meta["mode"] == "clean":
                 require("fault_events" not in q, "Clean question must not have fault events")
             else:
                 require(q["fault_events"] == fault_events(histories, meta, donor=donor, donor_index=donor_index),
