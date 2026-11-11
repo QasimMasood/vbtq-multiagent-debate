@@ -1,0 +1,77 @@
+{
+  "model": "meta-llama/Llama-3.1-8B-Instruct",
+  "revision": "0e9e39f249a16976918f6564b8830bc894c89659",
+  "chat_template_sha256": "e10ca381b1ccc5cf9db52e371f3b6651576caee0a630b452e2816b2d404d4b65",
+  "dataset": "gsm/fixed_gsm8k_test_300_seed0.json",
+  "dataset_sha256": "ad03c04c0ef9e23e22750a9224173b9aee18e896b3833c4ae754a15c8a175ff7",
+  "ordered_question_ids_sha256": "8f99b79de54c37d84277099a250f6f8c95938060dd3a55dedd7a9024aa9c919f",
+  "seeds": [
+    0,
+    1,
+    2
+  ],
+  "agents": 3,
+  "rounds": 3,
+  "question_limit": 300,
+  "temperature": 0.1,
+  "top_p": 1,
+  "max_tokens": 2048,
+  "n": 1,
+  "seed_rule": "run_seed * 1_000_000 + question_index * 9 + round_index * 3 + agent_index",
+  "conditions": [
+    {
+      "mode": "clean",
+      "variant": "none",
+      "status": "ready on main",
+      "implementation": "Merged clean GSM generator; ordinary debate without calculator.",
+      "accepted_commit": "499a2c040a161243cffd7967c00b677988430394",
+      "activation": "No intervention.",
+      "validation": "Rebuild all user/peer prompts; reject fault configuration and events."
+    },
+    {
+      "mode": "stale_memory",
+      "variant": "silent",
+      "status": "ready on main",
+      "implementation": "Merged stale_memory, one stale agent (1).",
+      "accepted_commit": "499a2c040a161243cffd7967c00b677988430394",
+      "activation": "Agent 1, round 3: both partners' round-1 responses replace round 2.",
+      "validation": "Rebuild agent 1's delivered prompt and both peers' normal prompts. Compare delivered text and parsed peer answers against fresh ones; compare behavior with paired clean."
+    },
+    {
+      "mode": "dropped_message",
+      "variant": "silent",
+      "status": "blocked — changes requested",
+      "implementation": "Bedanta PR #9 after requested fixes, approval and merge.",
+      "accepted_commit": null,
+      "activation": "Requested receiving round 2: omit agent 2's round-1 answer to agent 1; retain agent 3. Old runs exposed round 3.",
+      "validation": "After merge replay prompts and events, verify unchanged other recipients, no silent warning and normal round 3. Count omissions separately from recipient changes."
+    },
+    {
+      "mode": "misleading_agent",
+      "variant": "silent",
+      "status": "blocked — changes requested",
+      "implementation": "Bedanta PR #10 after corrected #9, approval and merge.",
+      "accepted_commit": null,
+      "activation": "Proposed private instruction to agent 3 in round 1; partners first see its answer in round 2.",
+      "validation": "After merge replay agent 3's private instruction, check silent peers receive no warning, compare its answers numerically to truth over all rounds and track peer exposure separately."
+    },
+    {
+      "mode": "wrong_handoff",
+      "variant": "silent",
+      "status": "ready on main",
+      "implementation": "Merged PR #8, previous-question donor rule.",
+      "accepted_commit": "499a2c040a161243cffd7967c00b677988430394",
+      "activation": "Agent 1, round 2: previous question's partners' round-1 messages. Question 0 has no donor.",
+      "validation": "Replay prior-question histories and same-question alternatives. Expect 299 eligible deliveries, at most 299 parsed-answer differences. Inspect round 3 propagation separately."
+    },
+    {
+      "mode": "tool_drift",
+      "variant": "silent",
+      "status": "requires integration and team approval",
+      "implementation": "Calculator PR #11, approved configuration, merged Llama-compatible adapter and replay validator.",
+      "accepted_commit": null,
+      "activation": "All agents, round 2 onward: shared calculator response envelope changes with value preserved; round 1 resets each question.",
+      "validation": "After merge replay tool requests, replies and subsequent model input; count valid changed-envelope exposures separately from failures, retries and final-answer changes. Comparator pending Farhan."
+    }
+  ]
+}
