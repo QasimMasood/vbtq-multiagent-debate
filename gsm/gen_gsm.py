@@ -33,11 +33,12 @@ def construct_message(agents, question, idx, note=None):
 # Fault injection. One switch per failure (metadata["mode"]); clean prompts are
 # unchanged. Each failure owner adds their mode here and to IMPLEMENTED_MODES.
 # ---------------------------------------------------------------------------
-IMPLEMENTED_MODES = ("clean", "stale_memory", "wrong_handoff")
+IMPLEMENTED_MODES = ("clean", "stale_memory", "wrong_handoff", "dropped_message")
 VISIBILITIES = ("silent", "loud")
 LOUD_TAG = "note: this message may be outdated"
 HANDOFF_LOUD_TAG = "note: this message may be misrouted"
 HANDOFF_DONOR_RULE = "previous_question"  # donor = same run, question_index - 1
+DROPPED_MESSAGE_LOUD_TAG = "note: 1 message failed to arrive"
 
 
 def stale_variant(visibility, stale_agents):
@@ -56,6 +57,9 @@ def check_fault_config(metadata):
         return
     if mode == "wrong_handoff":
         check_handoff_config(metadata)
+        return
+    if mode == "dropped_message":
+        check_dropped_message_config(metadata)
         return
     if mode != "stale_memory":
         return  # Other failures are validated by their own owners' code.
@@ -96,6 +100,35 @@ def check_handoff_config(metadata):
         raise ValueError("variant does not match the wrong_handoff settings.")
 
 
+
+def check_dropped_message_config(metadata):
+    """Validate the fixed dropped-message intervention."""
+    fault, agents, rounds = metadata.get("fault"), metadata["agents"], metadata["rounds"]
+    expected_fields = {"type", "visibility", "target_agent", "source_agent", "drop_round", "loud_tag"}
+    if (not isinstance(fault, dict) or set(fault) != expected_fields
+            or fault["type"] != "dropped_message"
+            or type(fault["target_agent"]) is not int or fault["target_agent"] != 1
+            or type(fault["source_agent"]) is not int or fault["source_agent"] != 2):
+        raise ValueError("Invalid dropped_message fault settings.")
+    if agents != 3:
+        raise ValueError("dropped_message requires exactly 3 agents.")
+    if type(fault["drop_round"]) is not int or not 2 <= fault["drop_round"] <= rounds:
+        raise ValueError("drop_round must be a one-based round between 2 and rounds.")
+    if fault["visibility"] not in VISIBILITIES:
+        raise ValueError("visibility must be 'silent' or 'loud'")
+    expected_tag = DROPPED_MESSAGE_LOUD_TAG if fault["visibility"] == "loud" else None
+    if fault["loud_tag"] != expected_tag:
+        raise ValueError("loud_tag must be set exactly for the loud variant.")
+    if metadata["variant"] != fault["visibility"]:
+        raise ValueError("variant does not match the dropped_message settings.")
+
+
+def is_dropped(round_index, agent_index, metadata):
+    """True for agent 1 in the configured dropped-message round (0-based inputs)."""
+    fault = metadata.get("fault")
+    return (metadata["mode"] == "dropped_message" and agent_index == 0
+            and round_index + 1 == fault["drop_round"])
+
 def is_misrouted(round_index, agent_index, metadata, donor):
     """True for the agent/round pair that receives another question's partner answers (0-based inputs).
 
@@ -132,6 +165,12 @@ def peer_message(others, question, round_index, agent_index, metadata, donor=Non
     elif is_misrouted(round_index, agent_index, metadata, donor):
         others = donor[:agent_index] + donor[agent_index + 1:]
         note = metadata["fault"]["loud_tag"]
+    elif is_dropped(round_index, agent_index, metadata):
+        source = metadata["fault"]["source_agent"] - 1
+        partner_ids = [i for i in range(metadata["agents"]) if i != agent_index]
+        others = [history for history, partner_id in zip(others, partner_ids)
+                  if partner_id != source]
+        note = metadata["fault"]["loud_tag"]
     return construct_message(others, question, idx, note=note)
 
 
@@ -167,6 +206,44 @@ def handoff_events(histories, metadata, donor, donor_index):
     return events
 
 
+
+def dropped_message_events(histories, metadata):
+    """Record the omitted message and whether it changed the answer information delivered."""
+    fault = metadata["fault"]
+    idx = 2 * (fault["drop_round"] - 1) - 1
+    target = fault["target_agent"]
+    omitted_source = fault["source_agent"]
+
+    omitted_text = histories[omitted_source - 1][idx]["content"]
+    remaining_sources = [
+        agent for agent in range(1, len(histories) + 1)
+        if agent != target and agent != omitted_source
+    ]
+    expected_sources = [
+        agent for agent in range(1, len(histories) + 1)
+        if agent != target
+    ]
+    delivered_text = [histories[agent - 1][idx]["content"] for agent in remaining_sources]
+    expected_text = [histories[agent - 1][idx]["content"] for agent in expected_sources]
+
+    omitted_answer = extract_answer(omitted_text)
+    delivered_answers = [extract_answer(message) for message in delivered_text]
+    expected_answers = [extract_answer(message) for message in expected_text]
+
+    return [{
+        "fault_type": "dropped_message",
+        "variant": metadata["variant"],
+        "round": fault["drop_round"],
+        "target_agent": target,
+        "omitted_source_agent": omitted_source,
+        "remaining_source_agents": remaining_sources,
+        "omitted_answer": omitted_answer,
+        "delivered_answers": delivered_answers,
+        "expected_answers": expected_answers,
+        "content_changed": delivered_text != expected_text,
+        "fault_applied": bool(delivered_answers) and omitted_answer != delivered_answers[0],
+    }]
+
 def fault_events(histories, metadata, donor=None, donor_index=None):
     """One record per stale agent: what it saw vs what it should have seen.
 
@@ -175,6 +252,8 @@ def fault_events(histories, metadata, donor=None, donor_index=None):
     """
     if metadata["mode"] == "wrong_handoff":
         return handoff_events(histories, metadata, donor, donor_index)
+    if metadata["mode"] == "dropped_message":
+        return dropped_message_events(histories, metadata)
     if metadata["mode"] != "stale_memory":
         return None
     fault, events = metadata["fault"], []
@@ -257,7 +336,8 @@ def output_lock(path):
 def build_metadata(subset_path, *, model="Qwen/Qwen2.5-7B-Instruct", agents=3,
                    rounds=3, temperature=0.7, top_p=1.0, max_tokens=2048,
                    run_seed=0, simulated=False, mode="clean", visibility=None,
-                   stale_agents=(1,), stale_round=3, handoff_round=2, question_limit=100):
+                   stale_agents=(1,), stale_round=3, handoff_round=2, drop_round=2,
+                   question_limit=100):
     if (agents, rounds) != (3, 3):
         raise ValueError("This seed policy is defined for 3 agents and 3 rounds only.")
     if mode not in IMPLEMENTED_MODES:
@@ -276,6 +356,13 @@ def build_metadata(subset_path, *, model="Qwen/Qwen2.5-7B-Instruct", agents=3,
         fault = {"type": "wrong_handoff", "visibility": visibility, "target_agents": [1],
                  "handoff_round": handoff_round, "donor_rule": HANDOFF_DONOR_RULE,
                  "loud_tag": HANDOFF_LOUD_TAG if visibility == "loud" else None}
+    elif mode == "dropped_message":
+        if visibility not in VISIBILITIES:
+            raise ValueError("visibility must be 'silent' or 'loud'")
+        variant = visibility
+        fault = {"type": "dropped_message", "visibility": visibility, "target_agent": 1,
+                 "source_agent": 2, "drop_round": drop_round,
+                 "loud_tag": DROPPED_MESSAGE_LOUD_TAG if visibility == "loud" else None}
     elif visibility is not None:
         raise ValueError("Clean runs have no visibility setting.")
     metadata = {
@@ -431,6 +518,8 @@ def main(argv=None):
                         help="Number of fixed GSM8K questions: 100 (pilot) or 300 (first 100 are the pilot's).")
     parser.add_argument("--stale-agents", type=int, nargs="+", default=[1],
                         help="One-based IDs of agents that read outdated answers (default: 1).")
+    parser.add_argument("--drop-round", type=int, default=2,
+                        help="One-based round in which agent 1 misses agent 2's message (default: 2).")
     args = parser.parse_args(argv)
     if (args.mode == "clean") != (args.variant is None):
         parser.error("Use --variant with a fault mode, and not with --mode clean.")
@@ -453,7 +542,7 @@ def main(argv=None):
         max_tokens=int(os.getenv("GSM_MAX_TOKENS", "2048")),
         run_seed=int(os.getenv("GSM_RUN_SEED", "0")),
         mode=args.mode, visibility=args.variant, stale_agents=args.stale_agents,
-        question_limit=args.subset,
+        drop_round=args.drop_round, question_limit=args.subset,
     )
     with create_client() as client:
         run_generation(client, subset_path, os.getenv("GSM_OUTPUT_PATH", metadata["run_id"] + ".json"),

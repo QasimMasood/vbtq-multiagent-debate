@@ -141,7 +141,7 @@ def _validate_log(log, subset=None):
             for position, message in enumerate(history):
                 require(message["role"] == ("user" if position % 2 == 0 else "assistant") and
                         isinstance(message["content"], str), "Invalid conversation message")
-        if meta["mode"] in ("clean", "stale_memory", "wrong_handoff"):
+        if meta["mode"] in ("clean", "stale_memory", "wrong_handoff", "dropped_message"):
             # Wrong handoff: the donor is the previous saved question in this same log.
             donor, donor_index = None, None
             if meta["mode"] == "wrong_handoff" and expected_index > 0:
