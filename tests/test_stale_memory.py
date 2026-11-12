@@ -164,7 +164,7 @@ class StaleMemoryTests(unittest.TestCase):
                dict(mode="stale_memory", visibility="silent", stale_agents=(0,)),
                dict(mode="stale_memory", visibility="silent", stale_agents=(1, 2, 3)),
                dict(mode="stale_memory", visibility="silent", stale_round=2),
-               dict(visibility="silent"), dict(mode="dropped_message")]
+               dict(visibility="silent")]
         for kwargs in bad:
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 build_metadata(self.subset, simulated=True, **kwargs)
