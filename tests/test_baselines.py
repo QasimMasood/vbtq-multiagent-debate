@@ -52,7 +52,8 @@ def make_baseline(run_seed=0, stop_after=None, output=None, subset=None, tempera
     return log, client, output, subset
 
 
-def debate_log(mode, variant, run_seed, correct_flags, model="Qwen/Qwen2.5-7B-Instruct", round1=None):
+def debate_log(mode, variant, run_seed, correct_flags, model="Qwen/Qwen2.5-7B-Instruct", round1=None,
+               temperature=0.1):
     """Synthetic complete debate log: final-round answers right or wrong per question."""
     questions = []
     for i, (q, ok) in enumerate(zip(QUESTIONS, correct_flags)):
@@ -67,6 +68,7 @@ def debate_log(mode, variant, run_seed, correct_flags, model="Qwen/Qwen2.5-7B-In
                           "question": q["question"], "ground_truth": q["answer"],
                           "ground_truth_answer": truth, "responses": responses})
     return {"metadata": {"mode": mode, "variant": variant, "model": model, "run_seed": run_seed,
+                         "temperature": temperature, "top_p": 1.0, "max_tokens": 2048,
                          "question_limit": len(QUESTIONS), "simulated": False,
                          "run_id": f"{mode}_{variant}_x_{run_seed}"},
             "questions": questions}
@@ -151,6 +153,25 @@ class ScoringTests(unittest.TestCase):
         self.assertEqual(summary[0]["mode"], "clean")  # clean listed first
         for name in ("baselines.csv", "per_run.csv", "summary.csv", "summary.md"):
             self.assertTrue((tmp / "out" / name).exists())
+
+    def test_skips_debate_with_other_temperature(self):
+        baseline, _, _, _ = make_baseline()  # temperature 0.1
+        tmp = Path(tempfile.mkdtemp())
+        (tmp / "base.json").write_text(json.dumps(baseline), encoding="utf-8")
+        (tmp / "clean_t07.json").write_text(json.dumps(debate_log("clean", "none", 0, [True] * 3, temperature=0.7)))
+        base_rows, per_run, _ = cg.run([tmp / "base.json"], [tmp / "clean_t07.json"], tmp / "out",
+                                       include_incomplete=True)
+        self.assertEqual(per_run, [])  # not paired with the t0.1 baseline
+        self.assertIsNone(base_rows[0]["round1_agreement_with_clean"])
+
+    def test_refuses_mixed_baseline_settings(self):
+        tmp = Path(tempfile.mkdtemp())
+        low, _, _, _ = make_baseline(temperature=0.1)
+        high, _, _, _ = make_baseline(temperature=0.7)
+        (tmp / "low.json").write_text(json.dumps(low), encoding="utf-8")
+        (tmp / "high.json").write_text(json.dumps(high), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            cg.run([tmp / "low.json", tmp / "high.json"], [], tmp / "out", include_incomplete=True)
 
     def test_round1_agreement_detects_mismatch(self):
         baseline, _, _, _ = make_baseline()

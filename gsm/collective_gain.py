@@ -30,6 +30,14 @@ except ImportError:
     from gen_baselines import SINGLE_AGENT_SAMPLE, validate_baseline_log
 
 
+SAMPLING = ("temperature", "top_p", "max_tokens")
+
+
+def pair_key(meta):
+    """A debate is compared only with a baseline of the same model, seed and sampling settings."""
+    return (meta.get("model"), meta.get("run_seed")) + tuple(meta.get(k) for k in SAMPLING)
+
+
 def _expected(record):
     return metrics.extract_ground_truth(metrics.get_ground_truth(record))
 
@@ -149,16 +157,16 @@ def run(baseline_paths, debate_paths, out_dir, include_incomplete=False):
         log = _load(path)
         validate_baseline_log(log, require_complete=not include_incomplete)
         meta = log["metadata"]
-        key = (meta["model"], meta["run_seed"])
+        key = pair_key(meta)
         if key in baselines:
-            raise ValueError(f"Two baseline logs for model {key[0]}, seed {key[1]}.")
+            raise ValueError(f"Two baseline logs for model {key[0]}, seed {key[1]}, same sampling settings.")
         scored = score_baseline(log)
         baselines[key] = (log, scored)
         n = len(scored)
         clean = next((d for d in debates.values() if d["metadata"].get("mode") == "clean"
-                      and d["metadata"].get("model") == key[0] and d["metadata"].get("run_seed") == key[1]), None)
+                      and pair_key(d["metadata"]) == key), None)
         baseline_rows.append({
-            "model": key[0], "run_seed": key[1], "questions": n,
+            "model": key[0], "run_seed": key[1], "temperature": meta["temperature"], "questions": n,
             "single_agent_acc": sum(r["single"] for r in scored.values()) / n,
             "single_agent_mean_of_9_acc": sum(r["single_mean"] for r in scored.values()) / n,
             "self_consistency_acc": sum(r["sc"] for r in scored.values()) / n,
@@ -170,12 +178,16 @@ def run(baseline_paths, debate_paths, out_dir, include_incomplete=False):
             "round1_agreement_with_clean": round1_agreement(log, clean) if clean else None,
         })
 
+    if len({key[2:] for key in baselines}) > 1:
+        raise ValueError("Baselines use different sampling settings. Run collective_gain once per setting.")
+
     per_run = []
     for name, log in sorted(debates.items()):
         meta = log["metadata"]
-        key = (meta.get("model"), meta.get("run_seed"))
+        key = pair_key(meta)
         if key not in baselines:
-            print(f"Skipping {name}: no baseline for model {key[0]}, seed {key[1]}.", file=sys.stderr)
+            print(f"Skipping {name}: no baseline with the same model, seed and sampling settings "
+                  f"(model {key[0]}, seed {key[1]}, temperature {key[2]}).", file=sys.stderr)
             continue
         _, base = baselines[key]
         deb = score_debate(log)
@@ -193,7 +205,7 @@ def run(baseline_paths, debate_paths, out_dir, include_incomplete=False):
         c_sc = sum(base[q]["sc"] and not deb[q]["debate"] for q in ids)
         per_run.append({
             "file": name, "model": key[0], "mode": meta.get("mode"), "variant": meta.get("variant"),
-            "run_seed": key[1], "questions": n,
+            "run_seed": key[1], "temperature": key[2], "questions": n,
             "debate_acc": debate_acc, "single_agent_acc": single_acc, "self_consistency_acc": sc_acc,
             "gain_vs_single": debate_acc - single_acc, "gain_vs_sc": debate_acc - sc_acc,
             "debate_only_right_vs_single": b_single, "single_only_right": c_single,

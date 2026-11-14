@@ -14,7 +14,8 @@ fi
 set -a; source .env; set +a
 
 mkdir -p runs runs/console
-MODEL_SLUG="${VLLM_MODEL##*/}"
+MODEL="${VLLM_MODEL:-Qwen/Qwen2.5-7B-Instruct}"
+MODEL_SLUG="${MODEL##*/}"
 pids=()
 names=()
 
