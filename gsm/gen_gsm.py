@@ -8,8 +8,10 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 try:
+    from . import tool_drift
     from .log_schema import SCHEMA_VERSION, CONFIG_VERSION, SEED_RULE, SEED_STATUS, FIXED_SUBSETS, question_id, extract_answer, validate_log, request_seed, run_name
 except ImportError:
+    import tool_drift
     from log_schema import SCHEMA_VERSION, CONFIG_VERSION, SEED_RULE, SEED_STATUS, FIXED_SUBSETS, question_id, extract_answer, validate_log, request_seed, run_name
 
 
@@ -39,7 +41,7 @@ def construct_message(agents, question, idx, note=None):
 # Fault injection. One switch per failure (metadata["mode"]); clean prompts are
 # unchanged. Each failure owner adds their mode here and to IMPLEMENTED_MODES.
 # ---------------------------------------------------------------------------
-IMPLEMENTED_MODES = ("clean", "stale_memory", "wrong_handoff", "dropped_message", "misleading_agent")
+IMPLEMENTED_MODES = ("clean", "stale_memory", "wrong_handoff", "dropped_message", "misleading_agent", "tool_drift")
 VISIBILITIES = ("silent", "loud")
 LOUD_TAG = "note: this message may be outdated"
 HANDOFF_LOUD_TAG = "note: this message may be misrouted"
@@ -66,6 +68,9 @@ def stale_variant(visibility, stale_agents):
 def check_fault_config(metadata):
     """Reject a log whose mode, variant and fault settings disagree."""
     mode, fault = metadata["mode"], metadata.get("fault")
+    if mode == "tool_drift":
+        tool_drift.check_config(metadata)
+        return
     if mode == "clean":
         if metadata["variant"] != "none" or "fault" in metadata:
             raise ValueError("Clean runs use variant 'none' and no fault settings.")
@@ -436,7 +441,7 @@ def build_metadata(subset_path, *, model="Qwen/Qwen2.5-7B-Instruct", agents=3,
                    rounds=3, temperature=0.7, top_p=1.0, max_tokens=2048,
                    run_seed=0, simulated=False, mode="clean", visibility=None,
                    stale_agents=(1,), stale_round=3, handoff_round=2, drop_round=2,
-                   question_limit=100):
+                   question_limit=100, tool_config=None):
     if (agents, rounds) != (3, 3):
         raise ValueError("This seed policy is defined for 3 agents and 3 rounds only.")
     if mode not in IMPLEMENTED_MODES:
@@ -472,6 +477,10 @@ def build_metadata(subset_path, *, model="Qwen/Qwen2.5-7B-Instruct", agents=3,
             "target_agent": 3,
             "loud_tag": MISLEADING_AGENT_LOUD_TAG if visibility == "loud" else None,
         }
+    elif mode == "tool_drift":
+        if visibility not in tool_drift.VARIANTS or tool_config is None:
+            raise ValueError("Select a calculator condition and configuration")
+        variant = visibility
     elif visibility is not None:
         raise ValueError("Clean runs have no visibility setting.")
     metadata = {
@@ -507,6 +516,10 @@ def build_metadata(subset_path, *, model="Qwen/Qwen2.5-7B-Instruct", agents=3,
         },
         "simulated": simulated,
     }
+    if mode == "tool_drift":
+        metadata["tool_config"] = tool_config
+        metadata["tool_code_sha256"] = hashlib.sha256(Path(tool_drift.__file__).read_bytes()).hexdigest()
+        tool_drift.check_config(metadata)
     if fault is not None:
         metadata["fault"] = fault
         check_fault_config(metadata)
@@ -540,6 +553,10 @@ def _run_generation(client, subset_path, output_path, metadata, stop_after):
         if log.get("metadata") != metadata:
             raise RuntimeError("Incompatible or legacy results. Use a new output name.")
         validate_log(log, questions)
+        if metadata["mode"] == "tool_drift":
+            for saved in log["questions"]:
+                path = tool_drift.trace_path(output_path, saved["question_index"])
+                tool_drift.validate_trace(metadata, saved, json.loads(path.read_text()))
     else:
         log = {"metadata": metadata, "questions": []}
     validate_log(log, questions)
@@ -552,6 +569,13 @@ def _run_generation(client, subset_path, output_path, metadata, stop_after):
         atomic_json(output_path, log)
     completed = {q["question_id"] for q in log["questions"]}
     agents, rounds = metadata["agents"], metadata["rounds"]
+
+    def request(messages, seed):
+        return client.chat.completions.create(
+            model=metadata["model"], messages=messages, n=1, temperature=metadata["temperature"],
+            top_p=metadata["top_p"], max_tokens=metadata["max_tokens"], seed=seed,
+        )
+
     for question_index, data in enumerate(questions):
         if stop_after is not None and len(log["questions"]) >= stop_after:
             break
@@ -568,6 +592,7 @@ def _run_generation(client, subset_path, output_path, metadata, stop_after):
             for agent_index in range(agents)
         ]
         responses = []
+        tool_turns = []
         for round_index in range(rounds):
             for agent_index, context in enumerate(agent_contexts):
                 if round_index != 0:
@@ -575,11 +600,12 @@ def _run_generation(client, subset_path, output_path, metadata, stop_after):
                     context.append(peer_message(others, question, round_index, agent_index, metadata,
                                                 donor=donor))
                 seed = request_seed(metadata["run_seed"], question_index, round_index, agent_index)
-                completion = client.chat.completions.create(
-                    model=metadata["model"], messages=context, n=1,
-                    temperature=metadata["temperature"], top_p=metadata["top_p"],
-                    max_tokens=metadata["max_tokens"], seed=seed,
-                )
+                if metadata["mode"] == "tool_drift":
+                    completion, turn = tool_drift.run_turn(request, context, metadata, seed,
+                                                           round_index + 1, agent_index + 1)
+                    tool_turns.append(turn)
+                else:
+                    completion = request(context, seed)
                 message = construct_assistant_message(completion)
                 context.append(message)
                 usage = getattr(completion, "usage", None)
@@ -605,6 +631,16 @@ def _run_generation(client, subset_path, output_path, metadata, stop_after):
         events = fault_events(agent_contexts, metadata, donor=donor, donor_index=donor_index, ground_truth=data["answer"])
         if events is not None:
             record["fault_events"] = events
+        if tool_turns:
+            for turn, response in zip(tool_turns, responses):
+                turn["answer_hash"] = tool_drift.digest(response["response"])
+            trace = dict(run_id=metadata["run_id"], simulated=metadata["simulated"],
+                         question_id=record["question_id"], question_index=question_index, turns=tool_turns)
+            record["tool_trace_sha256"] = tool_drift.digest(trace)
+            tool_drift.validate_trace(metadata, record, trace)
+            path = tool_drift.trace_path(output_path, question_index)
+            path.parent.mkdir(exist_ok=True)
+            atomic_json(path, trace)  # A committed question always has a complete trace on resume.
         log["questions"].append(record)
         validate_log(log, questions)
         atomic_json(output_path, log)
@@ -630,18 +666,23 @@ def main(argv=None):
     parser.add_argument("--seed-policy-approved", action="store_true",
                         help="Attest that the team has approved the proposed request-seed formula.")
     parser.add_argument("--mode", choices=IMPLEMENTED_MODES, default="clean")
-    parser.add_argument("--variant", choices=VISIBILITIES,
-                        help="Required for a fault mode: silent (no warning) or loud (tagged).")
+    parser.add_argument("--variant", choices=tool_drift.VARIANTS,
+                        help="Condition within a fault mode; clean_with_tool is the calculator control.")
     parser.add_argument("--subset", type=int, choices=sorted(FIXED_SUBSETS), default=100,
                         help="Number of fixed GSM8K questions: 100 (pilot) or 300 (first 100 are the pilot's).")
     parser.add_argument("--stale-agents", type=int, nargs="+", default=[1],
                         help="One-based IDs of agents that read outdated answers (default: 1).")
     parser.add_argument("--drop-round", type=int, default=2,
                         help="One-based round in which agent 1 misses agent 2's message (default: 2).")
+    parser.add_argument("--tool-config", type=Path, help="Calculator decision file (defaults to review proposal)")
+    parser.add_argument("--tool-mock", action="store_true", help="Offline scripted calculator run")
     args = parser.parse_args(argv)
+    calculator = args.mode == "tool_drift"
+    if not calculator and (args.tool_mock or args.tool_config or args.variant == "clean_with_tool"):
+        parser.error("Calculator settings require --mode tool_drift")
     if (args.mode == "clean") != (args.variant is None):
         parser.error("Use --variant with a fault mode, and not with --mode clean.")
-    if not args.seed_policy_approved:
+    if not args.seed_policy_approved and not args.tool_mock:
         parser.error("Team approval of the proposed request-seed formula is required before inference. "
                      "Pass --seed-policy-approved only after that approval.")
     subset_name, subset_digest = FIXED_SUBSETS[args.subset]
@@ -655,15 +696,20 @@ def main(argv=None):
     metadata = build_metadata(
         subset_path,
         model=os.getenv("VLLM_MODEL", "Qwen/Qwen2.5-7B-Instruct"),
-        temperature=float(os.getenv("GSM_TEMPERATURE", "0.7")),
+        temperature=float(os.getenv("GSM_TEMPERATURE", "0.1" if calculator else "0.7")),
         top_p=float(os.getenv("GSM_TOP_P", "1.0")),
         max_tokens=int(os.getenv("GSM_MAX_TOKENS", "2048")),
         run_seed=int(os.getenv("GSM_RUN_SEED", "0")),
         mode=args.mode, visibility=args.variant, stale_agents=args.stale_agents,
-        drop_round=args.drop_round, question_limit=args.subset,
+        drop_round=args.drop_round, question_limit=args.subset, simulated=args.tool_mock,
+        tool_config=json.loads((args.tool_config or tool_drift.REVIEW_CONFIG).read_text()) if calculator else None,
     )
-    with create_client() as client:
-        run_generation(client, subset_path, os.getenv("GSM_OUTPUT_PATH", metadata["run_id"] + ".json"),
+    default_output = metadata["run_id"] + ".json"
+    if args.tool_mock:
+        default_output = "runs/MOCK_ONLY/" + default_output
+        print("MOCK ONLY — scripted calculator responses; diagnostic only.")
+    with (tool_drift.mock_client() if args.tool_mock else create_client()) as client:
+        run_generation(client, subset_path, os.getenv("GSM_OUTPUT_PATH", default_output),
                        metadata, stop_after=args.stop_after)
 
 
