@@ -1,0 +1,9 @@
+{
+  "approval_reference": "Approved Thet's Nov 7 tool drift spec as written (docs/TOOL_DRIFT_SPEC.md).",
+  "activation_round": 2,
+  "precision": 28,
+  "operators": "+-*/",
+  "require_first_call": true,
+  "disclose_available_name": true,
+  "action_seed_offset": 10000000
+}
