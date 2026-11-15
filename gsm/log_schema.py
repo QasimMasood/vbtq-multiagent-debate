@@ -85,7 +85,10 @@ def _validate_log(log, subset=None):
             "Unknown question ID rule")
     require(isinstance(meta["subset_id"], str) and bool(meta["subset_id"]), "Invalid subset ID")
     require(re.fullmatch(r"[0-9a-f]{64}", meta["dataset_sha256"]) is not None, "Invalid dataset hash")
-    require(set(meta["code_sha256"]) == {"gen_gsm.py", "eval_gsm.py", "log_schema.py"} and
+    expected_hashes = {"gen_gsm.py", "eval_gsm.py", "log_schema.py"}
+    if meta["mode"] == "misleading_agent":
+        expected_hashes.add("metrics.py")
+    require(set(meta["code_sha256"]) == expected_hashes and
             all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in meta["code_sha256"].values()),
             "Invalid source hashes")
     require(meta["schema_version"] == SCHEMA_VERSION, "Unsupported schema version")
@@ -95,9 +98,9 @@ def _validate_log(log, subset=None):
             "Run ID mismatch")
     # Import at call time to avoid the generator/schema import cycle.
     try:
-        from .gen_gsm import initial_message, peer_message, check_fault_config, fault_events
+        from .gen_gsm import initial_message, peer_message, check_fault_config, fault_events, MISLEADING_AGENT_INSTRUCTION
     except ImportError:
-        from gen_gsm import initial_message, peer_message, check_fault_config, fault_events
+        from gen_gsm import initial_message, peer_message, check_fault_config, fault_events, MISLEADING_AGENT_INSTRUCTION
     check_fault_config(meta)
     agents, rounds = meta["agents"], meta["rounds"]
     require((agents, rounds) == (3, 3), "Seed policy currently supports only 3 agents and 3 rounds")
@@ -141,7 +144,7 @@ def _validate_log(log, subset=None):
             for position, message in enumerate(history):
                 require(message["role"] == ("user" if position % 2 == 0 else "assistant") and
                         isinstance(message["content"], str), "Invalid conversation message")
-        if meta["mode"] in ("clean", "stale_memory", "wrong_handoff", "tool_drift"):
+        if meta["mode"] in ("clean", "stale_memory", "wrong_handoff", "dropped_message", "misleading_agent", "tool_drift"):
             # Wrong handoff: the donor is the previous saved question in this same log.
             donor, donor_index = None, None
             if meta["mode"] == "wrong_handoff" and expected_index > 0:
@@ -149,7 +152,11 @@ def _validate_log(log, subset=None):
                 donor = log["questions"][donor_index]["conversations"]
             # Rebuild every prompt from the saved answers: proves which round each agent saw.
             for a, history in enumerate(histories):
-                require(history[0] == initial_message(q["question"]), "Initial prompt mismatch")
+                expected_initial = initial_message(
+                    q["question"],
+                    instruction=(MISLEADING_AGENT_INSTRUCTION if meta["mode"] == "misleading_agent" and a == 2 else None),
+                )
+                require(history[0] == expected_initial, "Initial prompt mismatch")
                 others = histories[:a] + histories[a + 1:]
                 for r in range(1, rounds):
                     require(history[2 * r] == peer_message(others, q["question"], r, a, meta, donor=donor),
@@ -160,8 +167,10 @@ def _validate_log(log, subset=None):
             elif meta["mode"] == "clean":
                 require("fault_events" not in q, "Clean question must not have fault events")
             else:
-                require(q["fault_events"] == fault_events(histories, meta, donor=donor, donor_index=donor_index),
-                        "Fault event mismatch")
+                require(q["fault_events"] == fault_events(
+                    histories, meta, donor=donor, donor_index=donor_index,
+                    ground_truth=q["ground_truth"],
+                ), "Fault event mismatch")
 
 
 def report_context(data, *, require_complete=False):

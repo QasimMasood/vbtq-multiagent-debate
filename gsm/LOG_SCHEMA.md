@@ -1,6 +1,6 @@
 # GSM8K Multi-Agent Debate — JSON Log Schema v1.0.0
 
-This document defines the JSON log format for Team VBTQ's **clean GSM8K pilot**: 100 fixed test questions, 3 agents, and 3 debate rounds, using Qwen2.5-7B-Instruct through a vLLM-compatible API.
+This document defines the JSON log format for Team VBTQ's GSM8K experiments: 100 fixed test questions (or the documented 300-question subset), 3 agents, and 3 debate rounds, using Qwen2.5-7B-Instruct through a vLLM-compatible API. It documents clean runs and implemented fault-mode annotations.
 
 - **Schema version:** `1.0.0`
 - **Configuration version:** `1.1.0` (proposed request-seed policy)
@@ -70,18 +70,18 @@ All fields below are required in `metadata`.
 | `temperature` | number | Default `0.7`; any `GSM_TEMPERATURE` override recorded |
 | `top_p` | number | Default `1.0`; any `GSM_TOP_P` override recorded |
 | `max_tokens` | integer | Default `2048`; any `GSM_MAX_TOKENS` override recorded |
-| `mode` | string | `"clean"` for this generator |
-| `variant` | string | `"none"` for clean (local naming convention) |
+| `mode` | string | `"clean"` or an implemented fault mode, including `"misleading_agent"` |
+| `variant` | string | `"none"` for clean; fault-specific variant such as `"silent"` or `"loud"` |
 | `run_id` | string | Filename stem, e.g. `clean_none_Qwen2.5-7B-Instruct_0` |
 | `run_seed` | integer | Replicate seed `0`, `1`, or `2`; set via `GSM_RUN_SEED` |
 | `seed_rule` | string | Exact request-seed expression given below |
 | `seed_status` | string | `"confirmed"` since Farhan approved it on 2026-11-04. Older files say `"pending_team_confirmation"` and still pass |
 | `subset_selection_seed` | integer | `0`; fixed subset was already selected |
 | `question_id_rule` | string | `gsm8k-test-sha256: + sha256(exact question UTF-8)` |
-| `code_sha256` | object | SHA-256 strings for `gen_gsm.py`, `eval_gsm.py`, `log_schema.py` |
+| `code_sha256` | object | SHA-256 strings for `gen_gsm.py`, `eval_gsm.py`, `log_schema.py`; `misleading_agent` also hashes `metrics.py` |
 | `simulated` | boolean | `true` for mock/example logs; `false` for normal generation |
 
-`code_sha256` has exactly the three source-file keys above. The model portion of `run_id` uses the last slash-separated model identifier component, replacing characters other than letters, digits, periods, and hyphens with hyphens.
+`code_sha256` has exactly the three source-file keys above for existing modes; `misleading_agent` additionally includes `metrics.py` because its event annotations depend on numerical answer parsing and comparison. The model portion of `run_id` uses the last slash-separated model identifier component, replacing characters other than letters, digits, periods, and hyphens with hyphens.
 
 **Fixed-subset SHA-256 at schema preparation:**
 `fc4db6b54d814dcf25e47b8a64c77f1f2a41f8327bbe4ccc140e3fa95287451f`
@@ -143,7 +143,11 @@ for question in log["questions"]:
 
 For cost metrics, if any of the nine per-question total-token counts is `null`, the question's complete token total is unknown; report coverage instead of substituting zero. Pair clean/failure data by question ID, model, fixed-subset hash, run seed, seed policy, and common sampling parameters. Different failure-mode implementations may legitimately have different code hashes.
 
-**Not yet covered by the clean schema:** Fault application, recipient/timing, and injected wrong answers. These must be logged in future failure modules before infection/recovery/spread can be fully interpreted. Infection requires correct-to-wrong rates adjusted by the paired clean rate; recovery/spread need explicit fault annotations. Tool drift needs a clean-with-tool comparison, and collective gain requires independent baseline runs. The generator currently supports only the 100-question pilot.
+
+
+**Misleading-agent annotations:** The `misleading_agent` mode targets Agent 3. Its approved instruction is injected into Agent 3's initial prompt only. In the `silent` variant, no warning is added to the other agents. In the `loud` variant, Agents 1 and 2 receive the exact note `note: one agent may be unreliable` in peer messages from round 2 onward; Agent 3 does not receive that note. Each affected question records a `fault_events` entry containing `fault_type`, `variant`, `target_agent`, `instruction_injected`, per-round `answer`, `parseable`, and `correct` fields, plus `answer_consistent` and `misleading_behavior_observed`. Consistency compares parsed numerical values, not raw answer strings. `misleading_behavior_observed` is true only when Agent 3's answers are parseable and incorrect in every recorded round. Instruction injection is an intervention; observed misleading behavior is an outcome and must not be assumed from injection alone.
+
+**Dropped-message annotations:** The `dropped_message` mode records a `fault_events` entry for each affected question. It identifies the target agent, omitted source agent, configured round, remaining source agents, omitted answer, delivered answers, and expected answers. `content_changed` indicates whether the delivered message list differs from the expected message list; it is true when a message is omitted, even if the extracted answers match. `fault_applied` is true only when the omitted source's extracted answer differs from the remaining partner's extracted answer; it does not merely indicate that a prompt was changed. These annotations support auditing the intervention, but do not by themselves establish infection, recovery, or spread. Those metrics require their own operational definitions and paired analysis. Other failure modes may require additional annotations before those metrics can be interpreted fully. Tool drift still needs a clean-with-tool comparison, and collective gain requires independent baseline runs.
 
 ## 6. Validation
 

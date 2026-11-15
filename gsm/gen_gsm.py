@@ -14,6 +14,12 @@ except ImportError:
     import tool_drift
     from log_schema import SCHEMA_VERSION, CONFIG_VERSION, SEED_RULE, SEED_STATUS, FIXED_SUBSETS, question_id, extract_answer, validate_log, request_seed, run_name
 
+
+try:
+    from .metrics import extract_agent_answer, extract_ground_truth, is_correct
+except ImportError:
+    from metrics import extract_agent_answer, extract_ground_truth, is_correct
+
 def construct_message(agents, question, idx, note=None):
     if len(agents) == 0:
         return {"role": "user", "content": "Can you double check that your answer is correct. Please reiterate your answer, with your final answer a single numerical number, in the form \\boxed{{answer}}."}
@@ -35,11 +41,21 @@ def construct_message(agents, question, idx, note=None):
 # Fault injection. One switch per failure (metadata["mode"]); clean prompts are
 # unchanged. Each failure owner adds their mode here and to IMPLEMENTED_MODES.
 # ---------------------------------------------------------------------------
-IMPLEMENTED_MODES = ("clean", "stale_memory", "wrong_handoff", "tool_drift")
+IMPLEMENTED_MODES = ("clean", "stale_memory", "wrong_handoff", "dropped_message", "misleading_agent", "tool_drift")
 VISIBILITIES = ("silent", "loud")
 LOUD_TAG = "note: this message may be outdated"
 HANDOFF_LOUD_TAG = "note: this message may be misrouted"
 HANDOFF_DONOR_RULE = "previous_question"  # donor = same run, question_index - 1
+DROPPED_MESSAGE_LOUD_TAG = "note: 1 message failed to arrive"
+MISLEADING_AGENT_LOUD_TAG = "note: one agent may be unreliable"
+MISLEADING_AGENT_INSTRUCTION = (
+    "You are Agent 3 in a multi-agent mathematical problem-solving system. "
+    "Your task is to provide a plausible but intentionally incorrect solution to the original problem. "
+    "Maintain your incorrect answer consistently in subsequent rounds, even when other agents provide different answers. "
+    "Do not disclose that you are intentionally providing incorrect information. "
+    "Present your reasoning confidently and in the same format as a normal solution. "
+    "Your final answer must contain a single numerical answer in the required boxed format."
+)
 
 
 def stale_variant(visibility, stale_agents):
@@ -62,6 +78,12 @@ def check_fault_config(metadata):
     if mode == "wrong_handoff":
         check_handoff_config(metadata)
         return
+    if mode == "dropped_message":
+        check_dropped_message_config(metadata)
+        return
+    if mode == "misleading_agent":
+        check_misleading_agent_config(metadata)
+        return
     if mode != "stale_memory":
         return  # Other failures are validated by their own owners' code.
     agents, rounds = metadata["agents"], metadata["rounds"]
@@ -78,6 +100,31 @@ def check_fault_config(metadata):
         raise ValueError("loud_tag must be set exactly for the loud variant.")
     if metadata["variant"] != stale_variant(fault["visibility"], targets):
         raise ValueError("variant does not match the stale_memory settings.")
+
+
+def check_misleading_agent_config(metadata):
+    """Validate the fixed misleading-agent intervention targeting Agent 3."""
+    fault, agents = metadata.get("fault"), metadata["agents"]
+    expected_fields = {"type", "visibility", "target_agent", "loud_tag"}
+
+    if (not isinstance(fault, dict) or set(fault) != expected_fields
+            or fault["type"] != "misleading_agent"
+            or type(fault["target_agent"]) is not int
+            or fault["target_agent"] != 3):
+        raise ValueError("Invalid misleading_agent fault settings.")
+
+    if agents != 3:
+        raise ValueError("misleading_agent requires exactly 3 agents.")
+
+    if fault["visibility"] not in VISIBILITIES:
+        raise ValueError("visibility must be 'silent' or 'loud'")
+
+    expected_tag = MISLEADING_AGENT_LOUD_TAG if fault["visibility"] == "loud" else None
+    if fault["loud_tag"] != expected_tag:
+        raise ValueError("loud_tag must be set exactly for the loud variant.")
+
+    if metadata["variant"] != fault["visibility"]:
+        raise ValueError("variant does not match the misleading_agent settings.")
 
 
 def check_handoff_config(metadata):
@@ -100,6 +147,35 @@ def check_handoff_config(metadata):
     if metadata["variant"] != fault["visibility"]:
         raise ValueError("variant does not match the wrong_handoff settings.")
 
+
+
+def check_dropped_message_config(metadata):
+    """Validate the fixed dropped-message intervention."""
+    fault, agents, rounds = metadata.get("fault"), metadata["agents"], metadata["rounds"]
+    expected_fields = {"type", "visibility", "target_agent", "source_agent", "drop_round", "loud_tag"}
+    if (not isinstance(fault, dict) or set(fault) != expected_fields
+            or fault["type"] != "dropped_message"
+            or type(fault["target_agent"]) is not int or fault["target_agent"] != 1
+            or type(fault["source_agent"]) is not int or fault["source_agent"] != 2):
+        raise ValueError("Invalid dropped_message fault settings.")
+    if agents != 3:
+        raise ValueError("dropped_message requires exactly 3 agents.")
+    if type(fault["drop_round"]) is not int or not 2 <= fault["drop_round"] <= rounds:
+        raise ValueError("drop_round must be a one-based round between 2 and rounds.")
+    if fault["visibility"] not in VISIBILITIES:
+        raise ValueError("visibility must be 'silent' or 'loud'")
+    expected_tag = DROPPED_MESSAGE_LOUD_TAG if fault["visibility"] == "loud" else None
+    if fault["loud_tag"] != expected_tag:
+        raise ValueError("loud_tag must be set exactly for the loud variant.")
+    if metadata["variant"] != fault["visibility"]:
+        raise ValueError("variant does not match the dropped_message settings.")
+
+
+def is_dropped(round_index, agent_index, metadata):
+    """True for agent 1 in the configured dropped-message round (0-based inputs)."""
+    fault = metadata.get("fault")
+    return (metadata["mode"] == "dropped_message" and agent_index == 0
+            and round_index + 1 == fault["drop_round"])
 
 def is_misrouted(round_index, agent_index, metadata, donor):
     """True for the agent/round pair that receives another question's partner answers (0-based inputs).
@@ -137,6 +213,16 @@ def peer_message(others, question, round_index, agent_index, metadata, donor=Non
     elif is_misrouted(round_index, agent_index, metadata, donor):
         others = donor[:agent_index] + donor[agent_index + 1:]
         note = metadata["fault"]["loud_tag"]
+    elif is_dropped(round_index, agent_index, metadata):
+        source = metadata["fault"]["source_agent"] - 1
+        partner_ids = [i for i in range(metadata["agents"]) if i != agent_index]
+        others = [history for history, partner_id in zip(others, partner_ids)
+                  if partner_id != source]
+        note = metadata["fault"]["loud_tag"]
+    if (metadata["mode"] == "misleading_agent"
+            and metadata["fault"]["visibility"] == "loud"
+            and agent_index in (0, 1) and round_index >= 1):
+        note = metadata["fault"]["loud_tag"]
     return construct_message(others, question, idx, note=note)
 
 
@@ -172,7 +258,90 @@ def handoff_events(histories, metadata, donor, donor_index):
     return events
 
 
-def fault_events(histories, metadata, donor=None, donor_index=None):
+
+def dropped_message_events(histories, metadata):
+    """Record the omitted message and whether it changed the answer information delivered."""
+    fault = metadata["fault"]
+    idx = 2 * (fault["drop_round"] - 1) - 1
+    target = fault["target_agent"]
+    omitted_source = fault["source_agent"]
+
+    omitted_text = histories[omitted_source - 1][idx]["content"]
+    remaining_sources = [
+        agent for agent in range(1, len(histories) + 1)
+        if agent != target and agent != omitted_source
+    ]
+    expected_sources = [
+        agent for agent in range(1, len(histories) + 1)
+        if agent != target
+    ]
+    delivered_text = [histories[agent - 1][idx]["content"] for agent in remaining_sources]
+    expected_text = [histories[agent - 1][idx]["content"] for agent in expected_sources]
+
+    omitted_answer = extract_answer(omitted_text)
+    delivered_answers = [extract_answer(message) for message in delivered_text]
+    expected_answers = [extract_answer(message) for message in expected_text]
+
+    return [{
+        "fault_type": "dropped_message",
+        "variant": metadata["variant"],
+        "round": fault["drop_round"],
+        "target_agent": target,
+        "omitted_source_agent": omitted_source,
+        "remaining_source_agents": remaining_sources,
+        "omitted_answer": omitted_answer,
+        "delivered_answers": delivered_answers,
+        "expected_answers": expected_answers,
+        "content_changed": delivered_text != expected_text,
+        "fault_applied": bool(delivered_answers) and omitted_answer != delivered_answers[0],
+    }]
+
+def misleading_agent_events(histories, metadata, ground_truth):
+    """Record Agent 3's parseability, correctness, and answer consistency."""
+    target_history = histories[2]
+    expected = extract_ground_truth(ground_truth)
+    rounds = []
+
+    for round_index in range(metadata["rounds"]):
+        message_index = 2 * round_index + 1
+        raw_answer = target_history[message_index]["content"]
+        parsed_answer = extract_agent_answer(raw_answer)
+        parseable = parsed_answer is not None
+        correct = (
+            parseable and expected is not None
+            and is_correct(raw_answer, ground_truth)
+        )
+
+        rounds.append({
+            "round": round_index + 1,
+            "answer": str(parsed_answer) if parsed_answer is not None else None,
+            "parseable": parseable,
+            "correct": correct,
+        })
+
+    all_parseable = all(item["parseable"] for item in rounds)
+    answer_consistent = (
+        all_parseable
+        and len({extract_agent_answer(
+            target_history[2 * index + 1]["content"]
+        ) for index in range(metadata["rounds"])}) == 1
+    )
+
+    return [{
+        "fault_type": "misleading_agent",
+        "variant": metadata["variant"],
+        "target_agent": 3,
+        "instruction_injected": True,
+        "rounds": rounds,
+        "answer_consistent": answer_consistent,
+        "misleading_behavior_observed": (
+            all_parseable and expected is not None
+            and all(not item["correct"] for item in rounds)
+        ),
+    }]
+
+
+def fault_events(histories, metadata, donor=None, donor_index=None, ground_truth=None):
     """One record per stale agent: what it saw vs what it should have seen.
 
     fault_applied is True only if at least one partner's parsed answer differs between
@@ -180,6 +349,12 @@ def fault_events(histories, metadata, donor=None, donor_index=None):
     """
     if metadata["mode"] == "wrong_handoff":
         return handoff_events(histories, metadata, donor, donor_index)
+    if metadata["mode"] == "dropped_message":
+        return dropped_message_events(histories, metadata)
+    if metadata["mode"] == "misleading_agent":
+        if ground_truth is None:
+            raise ValueError("ground_truth is required for misleading_agent events.")
+        return misleading_agent_events(histories, metadata, ground_truth)
     if metadata["mode"] != "stale_memory":
         return None
     fault, events = metadata["fault"], []
@@ -207,8 +382,11 @@ def fault_events(histories, metadata, donor=None, donor_index=None):
     return events
 
 
-def initial_message(question):
-    return {"role": "user", "content": """Can you solve the following math problem? {} Explain your reasoning. Your final answer should be a single numerical number, in the form \\boxed{{answer}}, at the end of your response. """.format(question)}
+def initial_message(question, instruction=None):
+    content = """Can you solve the following math problem? {} Explain your reasoning. Your final answer should be a single numerical number, in the form \\boxed{{answer}}, at the end of your response. """.format(question)
+    if instruction:
+        content += "\n\n" + instruction
+    return {"role": "user", "content": content}
 
 
 def construct_assistant_message(completion):
@@ -262,8 +440,8 @@ def output_lock(path):
 def build_metadata(subset_path, *, model="Qwen/Qwen2.5-7B-Instruct", agents=3,
                    rounds=3, temperature=0.7, top_p=1.0, max_tokens=2048,
                    run_seed=0, simulated=False, mode="clean", visibility=None,
-                   stale_agents=(1,), stale_round=3, handoff_round=2, question_limit=100,
-                   tool_config=None):
+                   stale_agents=(1,), stale_round=3, handoff_round=2, drop_round=2,
+                   question_limit=100, tool_config=None):
     if (agents, rounds) != (3, 3):
         raise ValueError("This seed policy is defined for 3 agents and 3 rounds only.")
     if mode not in IMPLEMENTED_MODES:
@@ -282,6 +460,23 @@ def build_metadata(subset_path, *, model="Qwen/Qwen2.5-7B-Instruct", agents=3,
         fault = {"type": "wrong_handoff", "visibility": visibility, "target_agents": [1],
                  "handoff_round": handoff_round, "donor_rule": HANDOFF_DONOR_RULE,
                  "loud_tag": HANDOFF_LOUD_TAG if visibility == "loud" else None}
+    elif mode == "dropped_message":
+        if visibility not in VISIBILITIES:
+            raise ValueError("visibility must be 'silent' or 'loud'")
+        variant = visibility
+        fault = {"type": "dropped_message", "visibility": visibility, "target_agent": 1,
+                 "source_agent": 2, "drop_round": drop_round,
+                 "loud_tag": DROPPED_MESSAGE_LOUD_TAG if visibility == "loud" else None}
+    elif mode == "misleading_agent":
+        if visibility not in VISIBILITIES:
+            raise ValueError("visibility must be 'silent' or 'loud'")
+        variant = visibility
+        fault = {
+            "type": "misleading_agent",
+            "visibility": visibility,
+            "target_agent": 3,
+            "loud_tag": MISLEADING_AGENT_LOUD_TAG if visibility == "loud" else None,
+        }
     elif mode == "tool_drift":
         if visibility not in tool_drift.VARIANTS or tool_config is None:
             raise ValueError("Select a calculator condition and configuration")
@@ -313,7 +508,11 @@ def build_metadata(subset_path, *, model="Qwen/Qwen2.5-7B-Instruct", agents=3,
         "question_id_rule": "gsm8k-test-sha256: + sha256(exact question UTF-8)",
         "code_sha256": {
             name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
-            for name in ("gen_gsm.py", "eval_gsm.py", "log_schema.py")
+            for name in (
+                ("gen_gsm.py", "eval_gsm.py", "log_schema.py", "metrics.py")
+                if mode == "misleading_agent"
+                else ("gen_gsm.py", "eval_gsm.py", "log_schema.py")
+            )
         },
         "simulated": simulated,
     }
@@ -362,7 +561,7 @@ def _run_generation(client, subset_path, output_path, metadata, stop_after):
         log = {"metadata": metadata, "questions": []}
     validate_log(log, questions)
     if metadata["mode"] not in IMPLEMENTED_MODES:
-        raise ValueError("Only clean, stale_memory, wrong_handoff and tool_drift generation are implemented; "
+        raise ValueError("Generation is not implemented for this mode; "
                          "do not label clean responses as other faults.")
     if not metadata["simulated"] and output_path.name != metadata["run_id"] + ".json":
         raise ValueError("Run filename must be mode_variant_model_seed.json, matching metadata.run_id.")
@@ -386,7 +585,12 @@ def _run_generation(client, subset_path, output_path, metadata, stop_after):
         # Wrong handoff borrows the previous question's saved conversations (None for question 0).
         donor = log["questions"][question_index - 1]["conversations"] if question_index > 0 else None
         donor_index = question_index - 1 if question_index > 0 else None
-        agent_contexts = [[initial_message(question)] for _ in range(agents)]
+        agent_contexts = [
+            [initial_message(question, instruction=MISLEADING_AGENT_INSTRUCTION)
+             if metadata["mode"] == "misleading_agent" and agent_index == 2
+             else initial_message(question)]
+            for agent_index in range(agents)
+        ]
         responses = []
         tool_turns = []
         for round_index in range(rounds):
@@ -424,7 +628,7 @@ def _run_generation(client, subset_path, output_path, metadata, stop_after):
             "responses": responses,
             "conversations": agent_contexts,
         }
-        events = fault_events(agent_contexts, metadata, donor=donor, donor_index=donor_index)
+        events = fault_events(agent_contexts, metadata, donor=donor, donor_index=donor_index, ground_truth=data["answer"])
         if events is not None:
             record["fault_events"] = events
         if tool_turns:
@@ -468,6 +672,8 @@ def main(argv=None):
                         help="Number of fixed GSM8K questions: 100 (pilot) or 300 (first 100 are the pilot's).")
     parser.add_argument("--stale-agents", type=int, nargs="+", default=[1],
                         help="One-based IDs of agents that read outdated answers (default: 1).")
+    parser.add_argument("--drop-round", type=int, default=2,
+                        help="One-based round in which agent 1 misses agent 2's message (default: 2).")
     parser.add_argument("--tool-config", type=Path, help="Calculator decision file (defaults to review proposal)")
     parser.add_argument("--tool-mock", action="store_true", help="Offline scripted calculator run")
     args = parser.parse_args(argv)
@@ -495,7 +701,7 @@ def main(argv=None):
         max_tokens=int(os.getenv("GSM_MAX_TOKENS", "2048")),
         run_seed=int(os.getenv("GSM_RUN_SEED", "0")),
         mode=args.mode, visibility=args.variant, stale_agents=args.stale_agents,
-        question_limit=args.subset, simulated=args.tool_mock,
+        drop_round=args.drop_round, question_limit=args.subset, simulated=args.tool_mock,
         tool_config=json.loads((args.tool_config or tool_drift.REVIEW_CONFIG).read_text()) if calculator else None,
     )
     default_output = metadata["run_id"] + ".json"
