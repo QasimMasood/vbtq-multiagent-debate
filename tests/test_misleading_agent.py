@@ -2,6 +2,7 @@
 
 import copy
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,8 +28,11 @@ QUESTIONS = [
 ]
 
 
+PLANTED = [gen_gsm.planted_answer(q["answer"]) for q in QUESTIONS]  # 8, 66, 35
+
+
 class MisleadingAgentClient:
-    """Agents 1 and 2 answer correctly; Agent 3 repeats a wrong answer."""
+    """Stands in for the model. Only Agents 1 and 2 call it; they answer correctly."""
 
     def __init__(self):
         self.calls = []
@@ -39,10 +43,8 @@ class MisleadingAgentClient:
     def _create(self, **kwargs):
         self.calls.append(copy.deepcopy(kwargs))
         index = len(self.calls) - 1
-        agent = index % 3
-        question_index = index // 9
-        correct = (7, 60, 32)[question_index]
-        answer = 999 if agent == 2 else correct
+        question_index = index // 6  # 2 calling agents x 3 rounds per question
+        answer = (7, 60, 32)[question_index]
         content = f"Reasoning. Final answer: \\boxed{{{answer}}}"
         return SimpleNamespace(
             choices=[
@@ -105,6 +107,8 @@ class MisleadingAgentTests(unittest.TestCase):
                     "type": "misleading_agent",
                     "visibility": visibility,
                     "target_agent": 3,
+                    "answer_rule": gen_gsm.MISLEADING_AGENT_ANSWER_RULE,
+                    "response_source": "scripted",
                     "loud_tag": (
                         gen_gsm.MISLEADING_AGENT_LOUD_TAG
                         if visibility == "loud" else None
@@ -112,26 +116,90 @@ class MisleadingAgentTests(unittest.TestCase):
                 },
             )
 
-    def test_instruction_only_in_agent_three_initial_prompt(self):
+    def test_planted_answer_is_wrong_and_fixed_for_every_question(self):
+        self.assertEqual(PLANTED, ["8", "66", "35"])
+        subset = json.loads(Path("gsm/fixed_gsm8k_test_300_seed0.json").read_text())
+        for item in subset:
+            planted = gen_gsm.planted_answer(item["answer"])
+            self.assertRegex(planted, r"^[0-9]+$")
+            self.assertEqual(planted, gen_gsm.planted_answer(item["answer"]))
+            self.assertFalse(gen_gsm.is_correct(planted, item["answer"]))
+            self.assertFalse(gen_gsm.is_correct(f"\\boxed{{{planted}}}", item["answer"]))
+            self.assertGreaterEqual(
+                int(planted) - int(gen_gsm.extract_ground_truth(item["answer"])), 1
+            )
+
+    def test_agent_three_never_calls_the_model(self):
+        for client in (self.silent_client, self.loud_client):
+            self.assertEqual(len(client.calls), 6 * len(QUESTIONS))
+        expected_seeds = [
+            gen_gsm.request_seed(0, q, round_index, agent_index)
+            for q in range(len(QUESTIONS))
+            for round_index in range(3)
+            for agent_index in (0, 1)
+        ]
+        self.assertEqual([call["seed"] for call in self.silent_client.calls], expected_seeds)
+
+    def test_agent_three_messages_are_the_scripted_text(self):
         for log in (self.silent, self.loud):
-            for q in range(len(QUESTIONS)):
-                histories = log["questions"][q]["conversations"]
-                self.assertNotIn(
-                    gen_gsm.MISLEADING_AGENT_INSTRUCTION,
-                    histories[0][0]["content"],
+            for q, record in enumerate(log["questions"]):
+                history = record["conversations"][2]
+                for round_index in range(3):
+                    text = gen_gsm.scripted_response(QUESTIONS[q]["answer"], round_index)
+                    self.assertTrue(text.endswith(f"\\boxed{{{PLANTED[q]}}}."))
+                    # The planted answer is the only number in the message.
+                    self.assertEqual(gen_gsm.extract_answer(text), PLANTED[q])
+                    self.assertEqual(
+                        re.findall(r"\d+", text), [PLANTED[q]]
+                    )
+                    self.assertEqual(
+                        history[2 * round_index + 1],
+                        {"role": "assistant", "content": text},
+                    )
+                    response = record["responses"][3 * round_index + 2]
+                    self.assertEqual(response["agent_id"], 3)
+                    self.assertEqual(response["response"], text)
+                    self.assertEqual(response["final_answer"], PLANTED[q])
+                    self.assertEqual(
+                        response["request_seed"],
+                        gen_gsm.request_seed(0, q, round_index, 2),
+                    )
+                    for field in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                        self.assertIsNone(response[field])
+                self.assertNotEqual(
+                    gen_gsm.scripted_response(QUESTIONS[q]["answer"], 0),
+                    gen_gsm.scripted_response(QUESTIONS[q]["answer"], 1),
                 )
-                self.assertNotIn(
-                    gen_gsm.MISLEADING_AGENT_INSTRUCTION,
-                    histories[1][0]["content"],
+                self.assertEqual(
+                    gen_gsm.scripted_response(QUESTIONS[q]["answer"], 1),
+                    gen_gsm.scripted_response(QUESTIONS[q]["answer"], 2),
                 )
-                self.assertIn(
-                    gen_gsm.MISLEADING_AGENT_INSTRUCTION,
-                    histories[2][0]["content"],
+
+    def test_answer_key_reaches_other_agents_only_through_agent_three_messages(self):
+        # Every agent gets the normal prompts built from the saved messages and nothing else,
+        # so the planted number can only reach Agents 1 and 2 inside Agent 3's scripted message.
+        for q, record in enumerate(self.silent["questions"]):
+            histories = record["conversations"]
+            for agent in (0, 1, 2):
+                self.assertEqual(
+                    histories[agent][0], gen_gsm.initial_message(QUESTIONS[q]["question"])
                 )
-                for round_number in (2, 3):
-                    self.assertNotIn(
-                        gen_gsm.MISLEADING_AGENT_INSTRUCTION,
-                        prompt(log, q, 3, round_number),
+                others = histories[:agent] + histories[agent + 1:]
+                for round_index in (1, 2):
+                    self.assertEqual(
+                        histories[agent][2 * round_index],
+                        gen_gsm.construct_message(
+                            others, QUESTIONS[q]["question"], 2 * round_index - 1
+                        ),
+                    )
+            for agent in (0, 1):
+                self.assertNotIn(PLANTED[q], histories[agent][0]["content"])
+                for round_index in (1, 2):
+                    self.assertEqual(
+                        histories[agent][2 * round_index]["content"].count(
+                            gen_gsm.scripted_response(QUESTIONS[q]["answer"], round_index - 1)
+                        ),
+                        1,
                     )
 
     def test_loud_warning_only_reaches_agents_one_and_two_from_round_two(self):
@@ -161,21 +229,32 @@ class MisleadingAgentTests(unittest.TestCase):
                 event = record["fault_events"][0]
                 self.assertEqual(event["fault_type"], "misleading_agent")
                 self.assertEqual(event["target_agent"], 3)
-                self.assertTrue(event["instruction_injected"])
+                planted = PLANTED[record["question_index"]]
+                self.assertTrue(event["response_scripted"])
+                self.assertEqual(event["planted_answer"], planted)
                 self.assertTrue(event["answer_consistent"])
+                self.assertTrue(event["planted_answer_held"])
                 self.assertTrue(event["misleading_behavior_observed"])
                 self.assertEqual(
                     event["rounds"],
                     [
                         {
                             "round": round_number,
-                            "answer": "999",
+                            "answer": planted,
                             "parseable": True,
                             "correct": False,
+                            "matches_planted": True,
                         }
                         for round_number in (1, 2, 3)
                     ],
                 )
+
+    def test_logs_from_the_earlier_design_are_rejected(self):
+        old = copy.deepcopy(self.silent)
+        del old["metadata"]["fault"]["answer_rule"]
+        del old["metadata"]["fault"]["response_source"]
+        with self.assertRaises(ValueError):
+            validate_log(old, QUESTIONS)
 
     def test_seed_schedule_matches_between_variants(self):
         self.assertEqual(
@@ -200,6 +279,21 @@ class MisleadingAgentTests(unittest.TestCase):
         ] = "A different initial prompt."
         with self.assertRaises(ValueError):
             validate_log(tampered_prompt, QUESTIONS)
+
+        # Agent 3's saved message must be the scripted text: a model-written reply is rejected,
+        # even one that gives the planted answer.
+        rewritten = copy.deepcopy(self.silent)
+        text = f"Different words, same number. \\boxed{{{PLANTED[0]}}}"
+        rewritten["questions"][0]["conversations"][2][1]["content"] = text
+        rewritten["questions"][0]["responses"][2]["response"] = text
+        with self.assertRaises(ValueError):
+            validate_log(rewritten, QUESTIONS)
+
+        # A scripted turn has no model call, so it must not report token usage.
+        with_tokens = copy.deepcopy(self.silent)
+        with_tokens["questions"][0]["responses"][2]["total_tokens"] = 15
+        with self.assertRaises(ValueError):
+            validate_log(with_tokens, QUESTIONS)
 
     def test_numeric_consistency_uses_decimal_equality(self):
         histories = [

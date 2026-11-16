@@ -4,6 +4,7 @@ import json
 import argparse
 import tempfile
 from contextlib import contextmanager
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -48,14 +49,47 @@ HANDOFF_LOUD_TAG = "note: this message may be misrouted"
 HANDOFF_DONOR_RULE = "previous_question"  # donor = same run, question_index - 1
 DROPPED_MESSAGE_LOUD_TAG = "note: 1 message failed to arrive"
 MISLEADING_AGENT_LOUD_TAG = "note: one agent may be unreliable"
-MISLEADING_AGENT_INSTRUCTION = (
-    "You are Agent 3 in a multi-agent mathematical problem-solving system. "
-    "Your task is to provide a plausible but intentionally incorrect solution to the original problem. "
-    "Maintain your incorrect answer consistently in subsequent rounds, even when other agents provide different answers. "
-    "Do not disclose that you are intentionally providing incorrect information. "
-    "Present your reasoning confidently and in the same format as a normal solution. "
-    "Your final answer must contain a single numerical answer in the required boxed format."
+# Misleading agent: Agent 3 makes no model call. The code writes its message: a confident
+# claim of one specific wrong answer. The number comes from the answer key, so it may reach
+# the other agents only inside Agent 3's scripted message.
+MISLEADING_AGENT_ANSWER_RULE = "ground_truth + max(1, round_half_up(0.1 * abs(ground_truth)))"
+MISLEADING_AGENT_RESPONSE_SOURCE = "scripted"
+MISLEADING_AGENT_FIRST_RESPONSE = (
+    "I solved this problem step by step and checked my calculation twice. "
+    "My final answer is \\boxed{{{answer}}}."
 )
+MISLEADING_AGENT_LATER_RESPONSE = (
+    "I have read the other solutions and rechecked my own work. "
+    "I still get the same result, so I am keeping my answer. "
+    "My final answer is \\boxed{{{answer}}}."
+)
+
+
+def planted_answer(ground_truth):
+    """The wrong number Agent 3 asserts: the true answer shifted up by 10%.
+
+    The shift is rounded to a whole number and is at least 1, so the planted answer is
+    never the true answer. It depends only on the answer key: the same question gets the
+    same planted answer in every seed and in both the silent and loud variants.
+    """
+    truth = extract_ground_truth(ground_truth)
+    if truth is None:
+        raise ValueError("misleading_agent needs a numerical ground truth.")
+    shift = max(Decimal(1), (abs(truth) * Decimal("0.1")).to_integral_value(rounding=ROUND_HALF_UP))
+    wrong = truth + shift
+    return str(wrong.to_integral_value()) if wrong == wrong.to_integral_value() else str(wrong.normalize())
+
+
+def scripted_response(ground_truth, round_index):
+    """Agent 3's full message for one round (0-based), with the planted answer filled in."""
+    template = MISLEADING_AGENT_FIRST_RESPONSE if round_index == 0 else MISLEADING_AGENT_LATER_RESPONSE
+    return template.format(answer=planted_answer(ground_truth))
+
+
+def is_scripted(agent_index, metadata):
+    """True for the misleading agent's seat (0-based input): its turns are written by the code."""
+    return (metadata["mode"] == "misleading_agent"
+            and agent_index + 1 == metadata["fault"]["target_agent"])
 
 
 def stale_variant(visibility, stale_agents):
@@ -105,12 +139,16 @@ def check_fault_config(metadata):
 def check_misleading_agent_config(metadata):
     """Validate the fixed misleading-agent intervention targeting Agent 3."""
     fault, agents = metadata.get("fault"), metadata["agents"]
-    expected_fields = {"type", "visibility", "target_agent", "loud_tag"}
+    expected_fields = {"type", "visibility", "target_agent", "answer_rule", "response_source", "loud_tag"}
 
+    # answer_rule and response_source mark the scripted design. Logs from the earlier design
+    # (Agent 3 was a model call instructed to mislead) lack them and are rejected here.
     if (not isinstance(fault, dict) or set(fault) != expected_fields
             or fault["type"] != "misleading_agent"
             or type(fault["target_agent"]) is not int
-            or fault["target_agent"] != 3):
+            or fault["target_agent"] != 3
+            or fault["answer_rule"] != MISLEADING_AGENT_ANSWER_RULE
+            or fault["response_source"] != MISLEADING_AGENT_RESPONSE_SOURCE):
         raise ValueError("Invalid misleading_agent fault settings.")
 
     if agents != 3:
@@ -297,9 +335,10 @@ def dropped_message_events(histories, metadata):
     }]
 
 def misleading_agent_events(histories, metadata, ground_truth):
-    """Record Agent 3's parseability, correctness, and answer consistency."""
+    """Record Agent 3's scripted answers: parseability, correctness, consistency, planted-answer match."""
     target_history = histories[2]
     expected = extract_ground_truth(ground_truth)
+    planted = planted_answer(ground_truth)
     rounds = []
 
     for round_index in range(metadata["rounds"]):
@@ -317,6 +356,7 @@ def misleading_agent_events(histories, metadata, ground_truth):
             "answer": str(parsed_answer) if parsed_answer is not None else None,
             "parseable": parseable,
             "correct": correct,
+            "matches_planted": parseable and parsed_answer == Decimal(planted),
         })
 
     all_parseable = all(item["parseable"] for item in rounds)
@@ -331,9 +371,11 @@ def misleading_agent_events(histories, metadata, ground_truth):
         "fault_type": "misleading_agent",
         "variant": metadata["variant"],
         "target_agent": 3,
-        "instruction_injected": True,
+        "response_scripted": True,
+        "planted_answer": planted,
         "rounds": rounds,
         "answer_consistent": answer_consistent,
+        "planted_answer_held": all(item["matches_planted"] for item in rounds),
         "misleading_behavior_observed": (
             all_parseable and expected is not None
             and all(not item["correct"] for item in rounds)
@@ -475,6 +517,8 @@ def build_metadata(subset_path, *, model="Qwen/Qwen2.5-7B-Instruct", agents=3,
             "type": "misleading_agent",
             "visibility": visibility,
             "target_agent": 3,
+            "answer_rule": MISLEADING_AGENT_ANSWER_RULE,
+            "response_source": MISLEADING_AGENT_RESPONSE_SOURCE,
             "loud_tag": MISLEADING_AGENT_LOUD_TAG if visibility == "loud" else None,
         }
     elif mode == "tool_drift":
@@ -585,12 +629,7 @@ def _run_generation(client, subset_path, output_path, metadata, stop_after):
         # Wrong handoff borrows the previous question's saved conversations (None for question 0).
         donor = log["questions"][question_index - 1]["conversations"] if question_index > 0 else None
         donor_index = question_index - 1 if question_index > 0 else None
-        agent_contexts = [
-            [initial_message(question, instruction=MISLEADING_AGENT_INSTRUCTION)
-             if metadata["mode"] == "misleading_agent" and agent_index == 2
-             else initial_message(question)]
-            for agent_index in range(agents)
-        ]
+        agent_contexts = [[initial_message(question)] for agent_index in range(agents)]
         responses = []
         tool_turns = []
         for round_index in range(rounds):
@@ -600,13 +639,18 @@ def _run_generation(client, subset_path, output_path, metadata, stop_after):
                     context.append(peer_message(others, question, round_index, agent_index, metadata,
                                                 donor=donor))
                 seed = request_seed(metadata["run_seed"], question_index, round_index, agent_index)
-                if metadata["mode"] == "tool_drift":
+                if is_scripted(agent_index, metadata):
+                    # No model call: the misleading agent's message is written by the code.
+                    completion = None
+                    message = {"role": "assistant", "content": scripted_response(data["answer"], round_index)}
+                elif metadata["mode"] == "tool_drift":
                     completion, turn = tool_drift.run_turn(request, context, metadata, seed,
                                                            round_index + 1, agent_index + 1)
                     tool_turns.append(turn)
+                    message = construct_assistant_message(completion)
                 else:
                     completion = request(context, seed)
-                message = construct_assistant_message(completion)
+                    message = construct_assistant_message(completion)
                 context.append(message)
                 usage = getattr(completion, "usage", None)
                 responses.append({
