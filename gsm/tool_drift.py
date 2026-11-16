@@ -17,6 +17,9 @@ REVIEW_CONFIG = Path(__file__).with_name("tool_drift_review.json")
 OPERATIONS = {ast.Add: ("+", operator.add), ast.Sub: ("-", operator.sub),
               ast.Mult: ("*", operator.mul), ast.Div: ("/", operator.truediv)}
 TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
+# Models allowed to run the calculator protocol. Qwen is the model in the approved Nov 7 spec.
+# Llama was added on Nov 16 for the cross-model comparison: same protocol, same sampling.
+MODELS = ("Qwen/Qwen2.5-7B-Instruct", "meta-llama/Llama-3.1-8B-Instruct")
 
 
 def digest(value):
@@ -45,10 +48,11 @@ def check_config(meta):
     if approval is None and not meta["simulated"]:
         raise ValueError("Calculator configuration requires team approval before real inference")
     if ((meta["subset_id"], meta["dataset_sha256"]) != FIXED_SUBSETS[300] or meta["question_limit"] != 300
-            or (meta["model"], meta["temperature"], meta["top_p"], meta["max_tokens"]) !=
-            ("Qwen/Qwen2.5-7B-Instruct", 0.1, 1, 2048) or meta["variant"] not in VARIANTS
+            or meta["model"] not in MODELS
+            or (meta["temperature"], meta["top_p"], meta["max_tokens"]) != (0.1, 1, 2048)
+            or meta["variant"] not in VARIANTS
             or "fault" in meta or meta["seed_status"] != "confirmed"):
-        raise ValueError("Calculator run must match the fixed Qwen protocol")
+        raise ValueError("Calculator run must use an approved model and the fixed sampling settings")
     if not re.fullmatch("[a-f0-9]{64}", meta["tool_code_sha256"]):
         raise ValueError("Invalid calculator source hash")
 

@@ -165,3 +165,23 @@ class CalculatorTests(unittest.TestCase):
         paths = [self.generate(v, seed=i % 2)[0] for i, v in enumerate(tool.VARIANTS)]
         with self.assertRaisesRegex(ValueError, "Unpaired"):
             compare(paths, mock=True)
+
+    def test_only_approved_models_and_fixed_sampling_are_accepted(self):
+        subset = Path("gsm/fixed_gsm8k_test_300_seed0.json")
+
+        def build(model, **settings):
+            options = dict(model=model, temperature=0.1, mode="tool_drift", visibility="silent",
+                           question_limit=300, simulated=True, tool_config=CFG)
+            options.update(settings)
+            return runner.build_metadata(subset, **options)
+
+        self.assertEqual(tool.MODELS, ("Qwen/Qwen2.5-7B-Instruct", "meta-llama/Llama-3.1-8B-Instruct"))
+        for model in tool.MODELS:
+            meta = build(model)
+            self.assertEqual(meta["model"], model)
+            self.assertTrue(meta["run_id"].startswith("tool_drift_silent_" + model.rsplit("/", 1)[-1]))
+        for model in ("meta-llama/Llama-3.1-70B-Instruct", "Qwen/Qwen2.5-14B-Instruct"):
+            with self.assertRaisesRegex(ValueError, "approved model"):
+                build(model)
+        with self.assertRaisesRegex(ValueError, "approved model"):
+            build(tool.MODELS[1], temperature=0.7)
