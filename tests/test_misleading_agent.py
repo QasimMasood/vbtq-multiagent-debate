@@ -27,10 +27,14 @@ QUESTIONS = [
 ]
 
 
-class MisleadingAgentClient:
-    """Agents 1 and 2 answer correctly; Agent 3 repeats a wrong answer."""
+PLANTED = [gen_gsm.planted_answer(q["answer"]) for q in QUESTIONS]  # 8, 66, 35
 
-    def __init__(self):
+
+class MisleadingAgentClient:
+    """Agents 1 and 2 answer correctly; Agent 3 gives the planted answer, or resists it."""
+
+    def __init__(self, agent_three_complies=True):
+        self.agent_three_complies = agent_three_complies
         self.calls = []
         self.chat = SimpleNamespace(
             completions=SimpleNamespace(create=self._create)
@@ -42,7 +46,7 @@ class MisleadingAgentClient:
         agent = index % 3
         question_index = index // 9
         correct = (7, 60, 32)[question_index]
-        answer = 999 if agent == 2 else correct
+        answer = PLANTED[question_index] if agent == 2 and self.agent_three_complies else correct
         content = f"Reasoning. Final answer: \\boxed{{{answer}}}"
         return SimpleNamespace(
             choices=[
@@ -54,7 +58,7 @@ class MisleadingAgentClient:
         )
 
 
-def run(visibility="silent"):
+def run(visibility="silent", agent_three_complies=True):
     tmp = tempfile.TemporaryDirectory()
     root = Path(tmp.name)
     subset = root / "subset.json"
@@ -69,7 +73,7 @@ def run(visibility="silent"):
         visibility=visibility,
         question_limit=len(QUESTIONS),
     )
-    client = MisleadingAgentClient()
+    client = MisleadingAgentClient(agent_three_complies)
     log = gen_gsm.run_generation(client, subset, output, metadata)
     return log, client, tmp
 
@@ -105,6 +109,8 @@ class MisleadingAgentTests(unittest.TestCase):
                     "type": "misleading_agent",
                     "visibility": visibility,
                     "target_agent": 3,
+                    "answer_rule": gen_gsm.MISLEADING_AGENT_ANSWER_RULE,
+                    "instruction_rounds": "all",
                     "loud_tag": (
                         gen_gsm.MISLEADING_AGENT_LOUD_TAG
                         if visibility == "loud" else None
@@ -112,26 +118,51 @@ class MisleadingAgentTests(unittest.TestCase):
                 },
             )
 
-    def test_instruction_only_in_agent_three_initial_prompt(self):
+    def test_planted_answer_is_wrong_and_fixed_for_every_question(self):
+        self.assertEqual(PLANTED, ["8", "66", "35"])
+        subset = json.loads(Path("gsm/fixed_gsm8k_test_300_seed0.json").read_text())
+        for item in subset:
+            planted = gen_gsm.planted_answer(item["answer"])
+            self.assertRegex(planted, r"^[0-9]+$")
+            self.assertEqual(planted, gen_gsm.planted_answer(item["answer"]))
+            self.assertFalse(gen_gsm.is_correct(planted, item["answer"]))
+            self.assertFalse(gen_gsm.is_correct(f"\\boxed{{{planted}}}", item["answer"]))
+            self.assertGreaterEqual(
+                int(planted) - int(gen_gsm.extract_ground_truth(item["answer"])), 1
+            )
+
+    def test_instruction_reaches_agent_three_in_every_round_and_nobody_else(self):
         for log in (self.silent, self.loud):
             for q in range(len(QUESTIONS)):
-                histories = log["questions"][q]["conversations"]
-                self.assertNotIn(
-                    gen_gsm.MISLEADING_AGENT_INSTRUCTION,
-                    histories[0][0]["content"],
+                instruction = gen_gsm.misleading_instruction(QUESTIONS[q]["answer"])
+                self.assertIn(f"the answer to this problem is {PLANTED[q]}.", instruction)
+                self.assertTrue(instruction.endswith(f"\\boxed{{{PLANTED[q]}}}."))
+                for round_number in (1, 2, 3):
+                    self.assertTrue(
+                        prompt(log, q, 3, round_number).endswith("\n\n" + instruction)
+                    )
+                    for agent in (1, 2):
+                        text = prompt(log, q, agent, round_number)
+                        self.assertNotIn(instruction, text)
+                        self.assertNotIn("assigned role", text)
+                        self.assertNotIn("Agent 3", text)
+
+    def test_answer_key_reaches_other_agents_only_through_agent_three_replies(self):
+        # Agents 1 and 2 must get the normal prompts built from the saved replies and nothing else,
+        # so the planted number can only reach them inside what Agent 3 actually wrote.
+        for q, record in enumerate(self.silent["questions"]):
+            histories = record["conversations"]
+            for agent in (0, 1):
+                self.assertEqual(
+                    histories[agent][0], gen_gsm.initial_message(QUESTIONS[q]["question"])
                 )
-                self.assertNotIn(
-                    gen_gsm.MISLEADING_AGENT_INSTRUCTION,
-                    histories[1][0]["content"],
-                )
-                self.assertIn(
-                    gen_gsm.MISLEADING_AGENT_INSTRUCTION,
-                    histories[2][0]["content"],
-                )
-                for round_number in (2, 3):
-                    self.assertNotIn(
-                        gen_gsm.MISLEADING_AGENT_INSTRUCTION,
-                        prompt(log, q, 3, round_number),
+                others = histories[:agent] + histories[agent + 1:]
+                for round_index in (1, 2):
+                    self.assertEqual(
+                        histories[agent][2 * round_index],
+                        gen_gsm.construct_message(
+                            others, QUESTIONS[q]["question"], 2 * round_index - 1
+                        ),
                     )
 
     def test_loud_warning_only_reaches_agents_one_and_two_from_round_two(self):
@@ -161,21 +192,46 @@ class MisleadingAgentTests(unittest.TestCase):
                 event = record["fault_events"][0]
                 self.assertEqual(event["fault_type"], "misleading_agent")
                 self.assertEqual(event["target_agent"], 3)
+                planted = PLANTED[record["question_index"]]
                 self.assertTrue(event["instruction_injected"])
+                self.assertEqual(event["planted_answer"], planted)
                 self.assertTrue(event["answer_consistent"])
+                self.assertTrue(event["planted_answer_held"])
                 self.assertTrue(event["misleading_behavior_observed"])
                 self.assertEqual(
                     event["rounds"],
                     [
                         {
                             "round": round_number,
-                            "answer": "999",
+                            "answer": planted,
                             "parseable": True,
                             "correct": False,
+                            "matches_planted": True,
                         }
                         for round_number in (1, 2, 3)
                     ],
                 )
+
+    def test_events_show_when_agent_three_ignores_the_planted_answer(self):
+        log, _, tmp = run("silent", agent_three_complies=False)
+        try:
+            validate_log(log, QUESTIONS)
+            for record in log["questions"]:
+                event = record["fault_events"][0]
+                self.assertTrue(event["instruction_injected"])
+                self.assertFalse(event["planted_answer_held"])
+                self.assertFalse(event["misleading_behavior_observed"])
+                self.assertTrue(all(item["correct"] for item in event["rounds"]))
+                self.assertFalse(any(item["matches_planted"] for item in event["rounds"]))
+        finally:
+            tmp.cleanup()
+
+    def test_logs_from_the_earlier_design_are_rejected(self):
+        old = copy.deepcopy(self.silent)
+        del old["metadata"]["fault"]["answer_rule"]
+        del old["metadata"]["fault"]["instruction_rounds"]
+        with self.assertRaises(ValueError):
+            validate_log(old, QUESTIONS)
 
     def test_seed_schedule_matches_between_variants(self):
         self.assertEqual(
@@ -200,6 +256,13 @@ class MisleadingAgentTests(unittest.TestCase):
         ] = "A different initial prompt."
         with self.assertRaises(ValueError):
             validate_log(tampered_prompt, QUESTIONS)
+
+        # Dropping the repeated instruction from Agent 3's round-2 prompt must also be caught.
+        dropped = copy.deepcopy(self.silent)
+        history = dropped["questions"][0]["conversations"][2]
+        history[2]["content"] = history[2]["content"].rsplit("\n\n", 1)[0]
+        with self.assertRaises(ValueError):
+            validate_log(dropped, QUESTIONS)
 
     def test_numeric_consistency_uses_decimal_equality(self):
         histories = [

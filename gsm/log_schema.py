@@ -98,9 +98,9 @@ def _validate_log(log, subset=None):
             "Run ID mismatch")
     # Import at call time to avoid the generator/schema import cycle.
     try:
-        from .gen_gsm import initial_message, peer_message, check_fault_config, fault_events, MISLEADING_AGENT_INSTRUCTION
+        from .gen_gsm import initial_message, peer_message, check_fault_config, fault_events, misleading_instruction
     except ImportError:
-        from gen_gsm import initial_message, peer_message, check_fault_config, fault_events, MISLEADING_AGENT_INSTRUCTION
+        from gen_gsm import initial_message, peer_message, check_fault_config, fault_events, misleading_instruction
     check_fault_config(meta)
     agents, rounds = meta["agents"], meta["rounds"]
     require((agents, rounds) == (3, 3), "Seed policy currently supports only 3 agents and 3 rounds")
@@ -154,12 +154,13 @@ def _validate_log(log, subset=None):
             for a, history in enumerate(histories):
                 expected_initial = initial_message(
                     q["question"],
-                    instruction=(MISLEADING_AGENT_INSTRUCTION if meta["mode"] == "misleading_agent" and a == 2 else None),
+                    instruction=(misleading_instruction(q["ground_truth"]) if meta["mode"] == "misleading_agent" and a == 2 else None),
                 )
                 require(history[0] == expected_initial, "Initial prompt mismatch")
                 others = histories[:a] + histories[a + 1:]
                 for r in range(1, rounds):
-                    require(history[2 * r] == peer_message(others, q["question"], r, a, meta, donor=donor),
+                    require(history[2 * r] == peer_message(others, q["question"], r, a, meta, donor=donor,
+                                                           ground_truth=q["ground_truth"]),
                             "Peer prompt mismatch")
             if meta["mode"] == "tool_drift":
                 require(re.fullmatch(r"[0-9a-f]{64}", q["tool_trace_sha256"]) and "fault_events" not in q,
