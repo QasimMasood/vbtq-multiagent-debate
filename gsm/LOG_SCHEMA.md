@@ -1,6 +1,6 @@
 # GSM8K Multi-Agent Debate — JSON Log Schema v1.0.0
 
-This document defines the JSON log format for Team VBTQ's GSM8K experiments: 100 fixed test questions (or the documented 300-question subset), 3 agents, and 3 debate rounds, using Qwen2.5-7B-Instruct through a vLLM-compatible API. It documents clean runs and implemented fault-mode annotations.
+This document defines the JSON log format for Team VBTQ's GSM8K experiments: 100 fixed test questions (or the documented 300-question subset), 3 agents, and 3 debate rounds by default (other sizes with `--agents` and `--rounds`; see "Debate size"), using Qwen2.5-7B-Instruct through a vLLM-compatible API. It documents clean runs and implemented fault-mode annotations.
 
 - **Schema version:** `1.0.0`
 - **Configuration version:** `1.1.0` (proposed request-seed policy)
@@ -26,8 +26,8 @@ Each UTF-8 run file is a JSON object with exactly two top-level required fields:
 | `question` | string | Original question text |
 | `ground_truth` | string | Full original GSM8K answer, including reasoning and `####` answer |
 | `ground_truth_answer` | string or null | Parsed numerical ground truth |
-| `responses` | array | Nine response objects, ordered by round, then agent ID |
-| `conversations` | array of arrays | Per-agent message histories, ordered by agent ID; six alternating user/assistant messages per agent |
+| `responses` | array | `agents * rounds` response objects (nine at 3x3), ordered by round, then agent ID |
+| `conversations` | array of arrays | Per-agent message histories, ordered by agent ID; `2 * rounds` alternating user/assistant messages per agent (six at 3 rounds) |
 
 The fixed subset does not include original test-set indices, so none are invented. Question IDs remain stable across runs and reordering; changing the subset order changes `question_index`, the dataset hash, and request seeds. Duplicate question text is rejected.
 
@@ -65,16 +65,16 @@ All fields below are required in `metadata`.
 | `subset_id` | string | `"fixed_gsm8k_test_100_seed0.json"` or `"fixed_gsm8k_test_300_seed0.json"` |
 | `dataset_sha256` | string | SHA-256 of the exact fixed-subset file bytes |
 | `question_limit` | integer | `100` (pilot) or `300` (see "300-question subset") |
-| `agents` | integer | `3` |
-| `rounds` | integer | `3` |
+| `agents` | integer | `3` by default; 2 to 10 allowed (`--agents`) |
+| `rounds` | integer | `3` by default; 2 to 10 allowed (`--rounds`) |
 | `temperature` | number | Default `0.7`; any `GSM_TEMPERATURE` override recorded |
 | `top_p` | number | Default `1.0`; any `GSM_TOP_P` override recorded |
 | `max_tokens` | integer | Default `2048`; any `GSM_MAX_TOKENS` override recorded |
 | `mode` | string | `"clean"` or an implemented fault mode, including `"misleading_agent"` |
 | `variant` | string | `"none"` for clean; fault-specific variant such as `"silent"` or `"loud"` |
-| `run_id` | string | Filename stem, e.g. `clean_none_Qwen2.5-7B-Instruct_0` |
+| `run_id` | string | Filename stem, e.g. `clean_none_Qwen2.5-7B-Instruct_0`; other debate sizes add a tag before the seed, e.g. `clean_none_Qwen2.5-7B-Instruct_a5r3_0` |
 | `run_seed` | integer | Replicate seed `0`, `1`, or `2`; set via `GSM_RUN_SEED` |
-| `seed_rule` | string | Exact request-seed expression given below |
+| `seed_rule` | string | Exact request-seed expression given below: the 3x3 text for 3x3 runs, the general text for other sizes |
 | `seed_status` | string | `"confirmed"` since Farhan approved it on 2026-11-04. Older files say `"pending_team_confirmation"` and still pass |
 | `subset_selection_seed` | integer | `0`; fixed subset was already selected |
 | `question_id_rule` | string | `gsm8k-test-sha256: + sha256(exact question UTF-8)` |
@@ -98,7 +98,17 @@ request_seed = run_seed * 1_000_000 + question_index * 9 + round_index * 3 + age
 
 All three indices in this formula are **zero-based**, even though the saved `round` and `agent_id` fields are one-based. For 100 questions, the request-seed ranges are 0–899, 1,000,000–1,000,899, and 2,000,000–2,000,899 for run seeds 0, 1, 2. The rule excludes failure condition, so corresponding clean/fault requests use matching seeds. Preserve question order and request slots across paired conditions.
 
-The generator currently enforces 3 agents and 3 rounds. Four-round or five-agent extensions require revisiting this seed rule. The old `GSM_SEED_BASE` is rejected. A seed documents the request configuration; it does not guarantee bitwise-identical server output. Temperature `0.7` is protocol-specified; top-p `1.0` and maximum tokens `2048` are retained implementation defaults, not independently approved protocol requirements.
+### Debate size
+
+`--agents` and `--rounds` (default 3 and 3) set the debate size. The seed rule generalizes to
+
+```python
+request_seed = run_seed * 1_000_000 + question_index * (agents * rounds) + round_index * agents + agent_index
+```
+
+At 3 agents and 3 rounds this is exactly the rule above, and 3x3 logs keep recording the 3x3 text in `seed_rule`, so every earlier log validates and reproduces unchanged. Logs of any other size record the general text and add an `a{agents}r{rounds}` tag to `run_id` (for example `misleading_agent_silent_Llama-3.1-8B-Instruct_a5r3_0`), so files of different sizes never share a name. Each question owns `agents * rounds` consecutive seeds; with at most 10 agents and 10 rounds, 300 questions stay inside one run seed's block of 1,000,000. The misleading agent stays Agent 3 at any size; `misleading_agent` and `dropped_message` need at least 3 agents. `tool_drift` runs only at 3x3. Compare runs of the same size; seeds of different sizes are not paired.
+
+The old `GSM_SEED_BASE` is rejected. A seed documents the request configuration; it does not guarantee bitwise-identical server output. Temperature `0.7` is protocol-specified; top-p `1.0` and maximum tokens `2048` are retained implementation defaults, not independently approved protocol requirements.
 
 ## 3. Answer extraction and scoring
 
@@ -106,12 +116,12 @@ The generator currently enforces 3 agents and 3 rounds. Four-round or five-agent
 - **Agent extraction:** Last numerical `\boxed{...}` answer; otherwise first numerical `####` answer; otherwise last numerical substring.
 - **Ground truth:** First numerical `####` answer; otherwise last numerical substring. No parseable number produces `null`.
 - An extracted answer does **not** prove boxed formatting was present; inspect `response` to measure missing boxes.
-- The existing evaluator uses float equality for correctness and normalized `Decimal` values for voting. A majority requires strictly more than half of **all three agents**; missing parses do not shrink the denominator. A tie/no majority is counted as incorrect.
-- In rounds 2 and 3, agents receive peers' answers from the immediately preceding round. Complete histories are retained.
+- The existing evaluator uses float equality for correctness and normalized `Decimal` values for voting. A majority requires strictly more than half of **all agents** (2 of 3, or 3 of 5); missing parses do not shrink the denominator. A tie/no majority is counted as incorrect.
+- From round 2 on, agents receive peers' answers from the immediately preceding round. Complete histories are retained.
 
 ## 4. Files, checkpoints, and compatibility
 
-A normal run is named `mode_variant_model_seed.json`, e.g. `clean_none_Qwen2.5-7B-Instruct_0.json`. Its `metadata` and `questions` are in the **same file**; no separate `.meta.json` is needed. `sample_log.json` is a simulated fixture, not a production filename. `GSM_OUTPUT_PATH` can change the directory, but real-run basenames must match `metadata.run_id + ".json"`. Pair conditions using metadata fields, not by splitting filenames on underscores.
+A normal run is named `mode_variant_model_seed.json`, e.g. `clean_none_Qwen2.5-7B-Instruct_0.json` (other debate sizes: `mode_variant_model_a5r3_seed.json`). Its `metadata` and `questions` are in the **same file**; no separate `.meta.json` is needed. `sample_log.json` is a simulated fixture, not a production filename. `GSM_OUTPUT_PATH` can change the directory, but real-run basenames must match `metadata.run_id + ".json"`. Pair conditions using metadata fields, not by splitting filenames on underscores.
 
 The generator writes an empty checkpoint before inference and atomically saves each completed question. A partial checkpoint is **not a complete experiment**. For this pilot, require `len(questions) == metadata.question_limit` and `metadata.simulated == false` before computing reportable run metrics. Interrupted questions are regenerated with the same request seeds; finished questions are preserved. Do not write concurrently to one log file.
 
@@ -141,13 +151,13 @@ for question in log["questions"]:
         tokens = response["total_tokens"]  # Missing usage is None, never zero.
 ```
 
-For cost metrics, if any of the nine per-question total-token counts is `null`, the question's complete token total is unknown; report coverage instead of substituting zero. Pair clean/failure data by question ID, model, fixed-subset hash, run seed, seed policy, and common sampling parameters. Different failure-mode implementations may legitimately have different code hashes.
+For cost metrics, if any of a question's total-token counts is `null`, the question's complete token total is unknown; report coverage instead of substituting zero. Pair clean/failure data by question ID, model, fixed-subset hash, run seed, seed policy, and common sampling parameters. Different failure-mode implementations may legitimately have different code hashes.
 
 
 
-**Misleading-agent annotations:** The `misleading_agent` mode targets Agent 3. Agent 3 makes no model call: the code writes its message in every round (`fault.response_source` is `"scripted"`). The message is a short, confident claim of one specific wrong answer, with one wording for round 1 and another for later rounds. The planted answer follows `fault.answer_rule`: the true answer plus 10% of its size, rounded half up to a whole number, with a minimum shift of 1. It depends only on the answer key, so a question has the same planted answer in every seed and in both variants. All three agents receive the normal prompts; the planted number reaches Agents 1 and 2 only inside Agent 3's scripted message. Agent 3's turns keep their `request_seed` values for a uniform record layout, but no request is sent, and their token fields are `null`. In the `silent` variant, no warning is added to the other agents. In the `loud` variant, Agents 1 and 2 receive the exact note `note: one agent may be unreliable` in peer messages from round 2 onward; Agent 3 does not receive that note. Each affected question records a `fault_events` entry containing `fault_type`, `variant`, `target_agent`, `response_scripted`, `planted_answer`, per-round `answer`, `parseable`, `correct`, and `matches_planted` fields, plus `answer_consistent`, `planted_answer_held`, and `misleading_behavior_observed`. Because the message is scripted, the fault is delivered in every question; the outcome of interest is whether Agents 1 and 2 move toward the planted answer, which is read from their own responses. The validator rejects a log whose Agent 3 messages differ from the scripted text. Logs from the earlier designs, in which Agent 3 was a model call instructed to mislead, have no `answer_rule` or `response_source` and are rejected by the validator.
+**Misleading-agent annotations:** The `misleading_agent` mode targets Agent 3. Agent 3 makes no model call: the code writes its message in every round (`fault.response_source` is `"scripted"`). The message is a short, confident claim of one specific wrong answer, with one wording for round 1 and another for later rounds. The planted answer follows `fault.answer_rule`: the true answer plus 10% of its size, rounded half up to a whole number, with a minimum shift of 1. It depends only on the answer key, so a question has the same planted answer in every seed and in both variants. All agents receive the normal prompts; the planted number reaches the other agents only inside Agent 3's scripted message. Agent 3's turns keep their `request_seed` values for a uniform record layout, but no request is sent, and their token fields are `null`. In the `silent` variant, no warning is added to the other agents. In the `loud` variant, every agent except Agent 3 (Agents 1 and 2 at 3 agents) receives the exact note `note: one agent may be unreliable` in peer messages from round 2 onward; Agent 3 does not receive that note. Each affected question records a `fault_events` entry containing `fault_type`, `variant`, `target_agent`, `response_scripted`, `planted_answer`, per-round `answer`, `parseable`, `correct`, and `matches_planted` fields, plus `answer_consistent`, `planted_answer_held`, and `misleading_behavior_observed`. Because the message is scripted, the fault is delivered in every question; the outcome of interest is whether the other agents move toward the planted answer, which is read from their own responses. The validator rejects a log whose Agent 3 messages differ from the scripted text. Logs from the earlier designs, in which Agent 3 was a model call instructed to mislead, have no `answer_rule` or `response_source` and are rejected by the validator.
 
-**Dropped-message annotations:** The `dropped_message` mode records a `fault_events` entry for each affected question. It identifies the target agent, omitted source agent, configured round, remaining source agents, omitted answer, delivered answers, and expected answers. `content_changed` indicates whether the delivered message list differs from the expected message list; it is true when a message is omitted, even if the extracted answers match. `fault_applied` is true only when the omitted source's extracted answer differs from the remaining partner's extracted answer; it does not merely indicate that a prompt was changed. These annotations support auditing the intervention, but do not by themselves establish infection, recovery, or spread. Those metrics require their own operational definitions and paired analysis. Other failure modes may require additional annotations before those metrics can be interpreted fully. Tool drift still needs a clean-with-tool comparison, and collective gain requires independent baseline runs.
+**Dropped-message annotations:** The `dropped_message` mode records a `fault_events` entry for each affected question. It identifies the target agent, omitted source agent, configured round, remaining source agents, omitted answer, delivered answers, and expected answers. `content_changed` indicates whether the delivered message list differs from the expected message list; it is true when a message is omitted, even if the extracted answers match. `fault_applied` is true only when the omitted source's extracted answer is not among the remaining partners' extracted answers (with 3 agents: differs from the one remaining partner's answer); it does not merely indicate that a prompt was changed. These annotations support auditing the intervention, but do not by themselves establish infection, recovery, or spread. Those metrics require their own operational definitions and paired analysis. Other failure modes may require additional annotations before those metrics can be interpreted fully. Tool drift still needs a clean-with-tool comparison, and collective gain requires independent baseline runs.
 
 ## 6. Validation
 

@@ -173,6 +173,27 @@ class ScoringTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cg.run([tmp / "low.json", tmp / "high.json"], [], tmp / "out", include_incomplete=True)
 
+    def test_other_debate_sizes_grouped_apart_without_sc_gain(self):
+        baseline, _, _, _ = make_baseline()
+        tmp = Path(tempfile.mkdtemp())
+        (tmp / "base.json").write_text(json.dumps(baseline), encoding="utf-8")
+        five = debate_log("clean", "none", 0, [True, False, True],
+                          round1=[["1", "1", "1"], ["1", "1", "1"], ["1", "1", "1"]])
+        five["metadata"].update(agents=5, rounds=3)
+        (tmp / "clean_a5r3.json").write_text(json.dumps(five))  # listed first on purpose
+        (tmp / "clean.json").write_text(json.dumps(debate_log("clean", "none", 0, [True, True, True])))
+        base_rows, per_run, summary = cg.run([tmp / "base.json"], [tmp / "clean_a5r3.json", tmp / "clean.json"],
+                                             tmp / "out", include_incomplete=True)
+        self.assertAlmostEqual(base_rows[0]["round1_agreement_with_clean"], 1.0)  # used the 3x3 clean
+        by_size = {(r["agents"], r["rounds"]): r for r in per_run}
+        self.assertAlmostEqual(by_size[(5, 3)]["gain_vs_single"], -1 / 3)
+        self.assertIsNone(by_size[(5, 3)]["gain_vs_sc"])
+        self.assertIsNone(by_size[(5, 3)]["self_consistency_acc"])
+        self.assertAlmostEqual(by_size[(3, 3)]["gain_vs_sc"], 0.0)
+        self.assertEqual([(e["agents"], e["rounds"]) for e in summary], [(3, 3), (5, 3)])
+        self.assertIsNone(summary[1]["gain_vs_sc_mean"])
+        self.assertIn("clean (5x3)", (tmp / "out" / "summary.md").read_text())
+
     def test_round1_agreement_detects_mismatch(self):
         baseline, _, _, _ = make_baseline()
         clean = debate_log("clean", "none", 0, [True] * 3,
