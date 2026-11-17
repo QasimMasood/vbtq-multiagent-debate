@@ -11,6 +11,12 @@ except ImportError:
 SCHEMA_VERSION = "1.0.0"
 CONFIG_VERSION = "1.1.0"
 SEED_RULE = "run_seed * 1_000_000 + question_index * 9 + round_index * 3 + agent_index"
+# The same rule for any debate shape. At 3 agents x 3 rounds it gives exactly SEED_RULE's seeds,
+# and 3x3 logs keep recording the SEED_RULE text, so every earlier log stays valid unchanged.
+GENERAL_SEED_RULE = ("run_seed * 1_000_000 + question_index * (agents * rounds) "
+                     "+ round_index * agents + agent_index")
+DEFAULT_AGENTS, DEFAULT_ROUNDS = 3, 3
+MAX_AGENTS, MAX_ROUNDS = 10, 10  # 300 questions x 100 slots stays far inside one run seed's block
 SEED_STATUS = "confirmed"  # seed rule and sampling approved by Farhan on 2026-11-04
 LEGACY_SEED_STATUS = "pending_team_confirmation"  # still accepted so earlier run files stay valid
 # Fixed question subsets by size: file name and SHA-256 of the exact file bytes.
@@ -20,24 +26,53 @@ FIXED_SUBSETS = {
 }
 
 
-def request_seed(run_seed, question_index, round_index, agent_index):
-    """Proposed 3-by-3 protocol mapping; independent of failure condition."""
+def check_shape(agents, rounds):
+    """Reject a debate size the seed rule does not cover."""
+    if type(agents) is not int or not 2 <= agents <= MAX_AGENTS:
+        raise ValueError(f"agents must be an integer from 2 to {MAX_AGENTS}")
+    if type(rounds) is not int or not 2 <= rounds <= MAX_ROUNDS:
+        raise ValueError(f"rounds must be an integer from 2 to {MAX_ROUNDS}")
+
+
+def is_default_shape(agents, rounds):
+    return (agents, rounds) == (DEFAULT_AGENTS, DEFAULT_ROUNDS)
+
+
+def seed_rule(agents=DEFAULT_AGENTS, rounds=DEFAULT_ROUNDS):
+    """The seed_rule text a log of this shape records (3x3 keeps the original text)."""
+    check_shape(agents, rounds)
+    return SEED_RULE if is_default_shape(agents, rounds) else GENERAL_SEED_RULE
+
+
+def request_seed(run_seed, question_index, round_index, agent_index,
+                 agents=DEFAULT_AGENTS, rounds=DEFAULT_ROUNDS):
+    """Team seed rule for any debate shape; independent of failure condition.
+
+    Each question owns agents * rounds consecutive seeds. At 3x3 this is the approved rule:
+    question_index * 9 + round_index * 3 + agent_index.
+    """
+    check_shape(agents, rounds)
     if type(run_seed) is not int or run_seed not in (0, 1, 2):
         raise ValueError("run_seed must be 0, 1, or 2")
     if type(question_index) is not int or not 0 <= question_index < 300:
         raise ValueError("question_index must be in [0, 299]")
-    if any(type(index) is not int or not 0 <= index < 3 for index in (round_index, agent_index)):
-        raise ValueError("round_index and agent_index must be in [0, 2]")
-    return run_seed * 1_000_000 + question_index * 9 + round_index * 3 + agent_index
+    if type(round_index) is not int or not 0 <= round_index < rounds:
+        raise ValueError(f"round_index must be in [0, {rounds - 1}]")
+    if type(agent_index) is not int or not 0 <= agent_index < agents:
+        raise ValueError(f"agent_index must be in [0, {agents - 1}]")
+    return (run_seed * 1_000_000 + question_index * (agents * rounds)
+            + round_index * agents + agent_index)
 
 
-def run_name(mode, variant, model, run_seed):
+def run_name(mode, variant, model, run_seed, agents=DEFAULT_AGENTS, rounds=DEFAULT_ROUNDS):
+    """mode_variant_model_seed; other shapes add a5r3-style tags before the seed."""
     # Keep the API identifier separately; only its basename goes in a filename.
     model_slug = re.sub(r"[^A-Za-z0-9.-]+", "-", model.rsplit("/", 1)[-1]).strip("-")
     if not model_slug or any(not re.fullmatch(r"[a-z][a-z0-9_]*", part) for part in (mode, variant)):
         raise ValueError("Invalid run filename components")
-    request_seed(run_seed, 0, 0, 0)
-    return f"{mode}_{variant}_{model_slug}_{run_seed}"
+    request_seed(run_seed, 0, 0, 0, agents, rounds)
+    shape = "" if is_default_shape(agents, rounds) else f"_a{agents}r{rounds}"
+    return f"{mode}_{variant}_{model_slug}{shape}_{run_seed}"
 
 
 
@@ -93,8 +128,12 @@ def _validate_log(log, subset=None):
             "Invalid source hashes")
     require(meta["schema_version"] == SCHEMA_VERSION, "Unsupported schema version")
     require(meta["configuration_version"] == CONFIG_VERSION, "Unsupported configuration version")
-    require(meta["seed_rule"] == SEED_RULE and meta["seed_status"] in (SEED_STATUS, LEGACY_SEED_STATUS), "Unknown seed policy")
-    require(meta["run_id"] == run_name(meta["mode"], meta["variant"], meta["model"], meta["run_seed"]),
+    agents, rounds = meta["agents"], meta["rounds"]
+    check_shape(agents, rounds)
+    require(meta["seed_rule"] == seed_rule(agents, rounds) and
+            meta["seed_status"] in (SEED_STATUS, LEGACY_SEED_STATUS), "Unknown seed policy")
+    require(meta["run_id"] == run_name(meta["mode"], meta["variant"], meta["model"], meta["run_seed"],
+                                       agents, rounds),
             "Run ID mismatch")
     # Import at call time to avoid the generator/schema import cycle.
     try:
@@ -102,10 +141,6 @@ def _validate_log(log, subset=None):
     except ImportError:
         from gen_gsm import initial_message, peer_message, check_fault_config, fault_events, is_scripted, scripted_response
     check_fault_config(meta)
-    agents, rounds = meta["agents"], meta["rounds"]
-    require((agents, rounds) == (3, 3), "Seed policy currently supports only 3 agents and 3 rounds")
-    require(type(agents) is int and agents > 0 and type(rounds) is int and rounds > 0,
-            "Invalid agents/rounds")
     require(isinstance(log["questions"], list), "questions must be a list")
     seen_ids, seen_indices = set(), set()
     for expected_index, q in enumerate(log["questions"]):
@@ -134,7 +169,7 @@ def _validate_log(log, subset=None):
             require(isinstance(response["response"], str), "Response must be text")
             require(response["final_answer"] == extract_answer(response["response"]), "Answer extraction mismatch")
             require(type(response["request_seed"]) is int and response["request_seed"] ==
-                    request_seed(meta["run_seed"], index, r, a), "Request seed mismatch")
+                    request_seed(meta["run_seed"], index, r, a, agents, rounds), "Request seed mismatch")
             require(histories[a][2 * r + 1] == {"role": "assistant", "content": response["response"]},
                     "History mismatch")
             for field in ("prompt_tokens", "completion_tokens", "total_tokens"):

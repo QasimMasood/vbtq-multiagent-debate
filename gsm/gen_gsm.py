@@ -11,9 +11,11 @@ from urllib.parse import urlsplit
 try:
     from . import tool_drift
     from .log_schema import SCHEMA_VERSION, CONFIG_VERSION, SEED_RULE, SEED_STATUS, FIXED_SUBSETS, question_id, extract_answer, validate_log, request_seed, run_name
+    from .log_schema import DEFAULT_AGENTS, DEFAULT_ROUNDS, check_shape, is_default_shape, seed_rule
 except ImportError:
     import tool_drift
     from log_schema import SCHEMA_VERSION, CONFIG_VERSION, SEED_RULE, SEED_STATUS, FIXED_SUBSETS, question_id, extract_answer, validate_log, request_seed, run_name
+    from log_schema import DEFAULT_AGENTS, DEFAULT_ROUNDS, check_shape, is_default_shape, seed_rule
 
 
 try:
@@ -103,6 +105,8 @@ def check_fault_config(metadata):
     """Reject a log whose mode, variant and fault settings disagree."""
     mode, fault = metadata["mode"], metadata.get("fault")
     if mode == "tool_drift":
+        if not is_default_shape(metadata["agents"], metadata["rounds"]):
+            raise ValueError("tool_drift runs use 3 agents and 3 rounds only.")
         tool_drift.check_config(metadata)
         return
     if mode == "clean":
@@ -151,8 +155,8 @@ def check_misleading_agent_config(metadata):
             or fault["response_source"] != MISLEADING_AGENT_RESPONSE_SOURCE):
         raise ValueError("Invalid misleading_agent fault settings.")
 
-    if agents != 3:
-        raise ValueError("misleading_agent requires exactly 3 agents.")
+    if type(agents) is not int or agents < 3:
+        raise ValueError("misleading_agent needs at least 3 agents (Agent 3 is the misleading agent).")
 
     if fault["visibility"] not in VISIBILITIES:
         raise ValueError("visibility must be 'silent' or 'loud'")
@@ -196,8 +200,8 @@ def check_dropped_message_config(metadata):
             or type(fault["target_agent"]) is not int or fault["target_agent"] != 1
             or type(fault["source_agent"]) is not int or fault["source_agent"] != 2):
         raise ValueError("Invalid dropped_message fault settings.")
-    if agents != 3:
-        raise ValueError("dropped_message requires exactly 3 agents.")
+    if type(agents) is not int or agents < 3:
+        raise ValueError("dropped_message needs at least 3 agents (agent 1 keeps one partner message).")
     if type(fault["drop_round"]) is not int or not 2 <= fault["drop_round"] <= rounds:
         raise ValueError("drop_round must be a one-based round between 2 and rounds.")
     if fault["visibility"] not in VISIBILITIES:
@@ -259,7 +263,7 @@ def peer_message(others, question, round_index, agent_index, metadata, donor=Non
         note = metadata["fault"]["loud_tag"]
     if (metadata["mode"] == "misleading_agent"
             and metadata["fault"]["visibility"] == "loud"
-            and agent_index in (0, 1) and round_index >= 1):
+            and not is_scripted(agent_index, metadata) and round_index >= 1):
         note = metadata["fault"]["loud_tag"]
     return construct_message(others, question, idx, note=note)
 
@@ -331,7 +335,8 @@ def dropped_message_events(histories, metadata):
         "delivered_answers": delivered_answers,
         "expected_answers": expected_answers,
         "content_changed": delivered_text != expected_text,
-        "fault_applied": bool(delivered_answers) and omitted_answer != delivered_answers[0],
+        # With 3 agents one answer is delivered, so this is omitted != that answer.
+        "fault_applied": bool(delivered_answers) and omitted_answer not in delivered_answers,
     }]
 
 def misleading_agent_events(histories, metadata, ground_truth):
@@ -479,13 +484,12 @@ def output_lock(path):
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def build_metadata(subset_path, *, model="Qwen/Qwen2.5-7B-Instruct", agents=3,
-                   rounds=3, temperature=0.7, top_p=1.0, max_tokens=2048,
+def build_metadata(subset_path, *, model="Qwen/Qwen2.5-7B-Instruct", agents=DEFAULT_AGENTS,
+                   rounds=DEFAULT_ROUNDS, temperature=0.7, top_p=1.0, max_tokens=2048,
                    run_seed=0, simulated=False, mode="clean", visibility=None,
                    stale_agents=(1,), stale_round=3, handoff_round=2, drop_round=2,
                    question_limit=100, tool_config=None):
-    if (agents, rounds) != (3, 3):
-        raise ValueError("This seed policy is defined for 3 agents and 3 rounds only.")
+    check_shape(agents, rounds)
     if mode not in IMPLEMENTED_MODES:
         raise ValueError(f"Unknown or unimplemented mode: {mode}")
     variant, fault = "none", None
@@ -544,9 +548,9 @@ def build_metadata(subset_path, *, model="Qwen/Qwen2.5-7B-Instruct", agents=3,
         "max_tokens": max_tokens,
         "mode": mode,
         "variant": variant,
-        "run_id": run_name(mode, variant, model, run_seed),
+        "run_id": run_name(mode, variant, model, run_seed, agents, rounds),
         "run_seed": run_seed,
-        "seed_rule": SEED_RULE,
+        "seed_rule": seed_rule(agents, rounds),
         "seed_status": SEED_STATUS,
         "subset_selection_seed": 0,
         "question_id_rule": "gsm8k-test-sha256: + sha256(exact question UTF-8)",
@@ -563,7 +567,7 @@ def build_metadata(subset_path, *, model="Qwen/Qwen2.5-7B-Instruct", agents=3,
     if mode == "tool_drift":
         metadata["tool_config"] = tool_config
         metadata["tool_code_sha256"] = hashlib.sha256(Path(tool_drift.__file__).read_bytes()).hexdigest()
-        tool_drift.check_config(metadata)
+        check_fault_config(metadata)
     if fault is not None:
         metadata["fault"] = fault
         check_fault_config(metadata)
@@ -638,7 +642,8 @@ def _run_generation(client, subset_path, output_path, metadata, stop_after):
                     others = agent_contexts[:agent_index] + agent_contexts[agent_index + 1:]
                     context.append(peer_message(others, question, round_index, agent_index, metadata,
                                                 donor=donor))
-                seed = request_seed(metadata["run_seed"], question_index, round_index, agent_index)
+                seed = request_seed(metadata["run_seed"], question_index, round_index, agent_index,
+                                    agents, rounds)
                 if is_scripted(agent_index, metadata):
                     # No model call: the misleading agent's message is written by the code.
                     completion = None
@@ -705,7 +710,7 @@ def create_client():
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Fixed GSM8K pilot (3 agents x 3 rounds), clean or with one fault.")
+    parser = argparse.ArgumentParser(description="Fixed GSM8K debate (default 3 agents x 3 rounds), clean or with one fault.")
     parser.add_argument("--stop-after", type=int, help="Stop at this many completed questions; 1 is a smoke test.")
     parser.add_argument("--seed-policy-approved", action="store_true",
                         help="Attest that the team has approved the proposed request-seed formula.")
@@ -718,6 +723,10 @@ def main(argv=None):
                         help="One-based IDs of agents that read outdated answers (default: 1).")
     parser.add_argument("--drop-round", type=int, default=2,
                         help="One-based round in which agent 1 misses agent 2's message (default: 2).")
+    parser.add_argument("--agents", type=int, default=DEFAULT_AGENTS,
+                        help="Number of debating agents (default: 3). Other values tag the run ID, e.g. a5r3.")
+    parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS,
+                        help="Number of debate rounds (default: 3).")
     parser.add_argument("--tool-config", type=Path, help="Calculator decision file (defaults to review proposal)")
     parser.add_argument("--tool-mock", action="store_true", help="Offline scripted calculator run")
     args = parser.parse_args(argv)
@@ -740,6 +749,7 @@ def main(argv=None):
     metadata = build_metadata(
         subset_path,
         model=os.getenv("VLLM_MODEL", "Qwen/Qwen2.5-7B-Instruct"),
+        agents=args.agents, rounds=args.rounds,
         temperature=float(os.getenv("GSM_TEMPERATURE", "0.1" if calculator else "0.7")),
         top_p=float(os.getenv("GSM_TOP_P", "1.0")),
         max_tokens=int(os.getenv("GSM_MAX_TOKENS", "2048")),
