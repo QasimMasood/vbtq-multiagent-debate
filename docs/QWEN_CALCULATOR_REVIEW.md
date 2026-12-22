@@ -2,9 +2,9 @@
 
 Base `main` is `499a2c040a161243cffd7967c00b677988430394`. The
 [November 1 spec](https://github.com/thet2z/vbtq-multiagent-debate/blob/e8fe1a716ee57f57985b5d2830d62fc41da33377/docs/TOOL_DRIFT_SPEC.md)
-describes the interfaces. [Farhan’s plan, p. 7](https://823algoversefall26.slack.com/files/U0BNCGGBHNK/F0CC9C3PZ9C/team_vbtq_____aaai-27_workshop_proposal___action_plan.pdf)
-assigns 300 questions for this deliverable. The [November 5 decision](https://823algoversefall26.slack.com/archives/C0C0FMRTTGA/p1793929633488179)
-confirms the answer seeds and sampling. The [November 10 review](https://823algoversefall26.slack.com/archives/C0C0FMRTTGA/p1794364790653699)
+describes the interfaces. Farhan’s plan, p. 7
+assigns 300 questions for this deliverable. The November 5 decision
+confirms the answer seeds and sampling. The November 10 review
 identified activation timing as a reason to rerun another fault.
 
 ## What runs
@@ -100,7 +100,7 @@ sidecars or mismatched seeds, and keep failed retries out of the vote.
 
 ## GPU commands · only after configuration and cost approval
 
-Use [the team’s serving script](https://823algoversefall26.slack.com/files/U0BNCGGBHNK/F0CFSE04AD8/serve_qwen.py)
+Use the team’s serving script
 with its existing Modal secret. It pins vLLM 0.21.0 and model/tokenizer revision
 `a09a35458c702b33eeacc393d103063234e8bc28`. If the approved team endpoint is
 already deployed, use its URL. Otherwise, from the directory containing the
